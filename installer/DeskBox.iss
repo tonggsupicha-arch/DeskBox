@@ -306,6 +306,7 @@ begin
   else if ActiveLanguage = 'bengali' then Result := 'bn-BD'
   else if ActiveLanguage = 'russian' then Result := 'ru-RU'
   else if ActiveLanguage = 'korean' then Result := 'ko-KR'
+  else if ActiveLanguage = 'thai' then Result := 'th-TH'
   else if ActiveLanguage = 'chinesesimplified' then Result := 'zh-CN'
   else if ActiveLanguage = 'chinesetraditional' then Result := 'zh-TW'
   else Result := 'en-US';

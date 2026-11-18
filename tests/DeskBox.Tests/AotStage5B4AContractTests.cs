@@ -135,7 +135,7 @@ public sealed class AotStage5B4AContractTests
                  {
                      "zh-CN", "zh-TW", "en-US", "ja-JP", "de-DE", "pt-BR",
                      "hi-IN", "es-ES", "fr-FR", "ar-SA", "bn-BD", "ru-RU",
-                     "ko-KR"
+                     "ko-KR", "th-TH"
                  })
         {
             Assert.Contains($"\"{locale}\"", source, StringComparison.Ordinal);

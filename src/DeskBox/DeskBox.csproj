@@ -310,6 +310,7 @@
     <EmbeddedResource Include="Strings\bn-BD.json" />
     <EmbeddedResource Include="Strings\ru-RU.json" />
     <EmbeddedResource Include="Strings\ko-KR.json" />
+    <EmbeddedResource Include="Strings\th-TH.json" />
   </ItemGroup>
 
   <ItemGroup>

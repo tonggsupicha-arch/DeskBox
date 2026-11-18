@@ -20,7 +20,8 @@ public sealed class WeatherCodeMapperLocalizationTests
         "ar-SA",
         "bn-BD",
         "ru-RU",
-        "ko-KR"
+        "ko-KR",
+        "th-TH"
     ];
 
     private static readonly int[] MappedCodes =

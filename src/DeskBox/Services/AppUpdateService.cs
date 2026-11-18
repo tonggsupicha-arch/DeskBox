@@ -554,6 +554,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
             LocalizationService.LanguageBengali => "bengali",
             LocalizationService.LanguageRussian => "russian",
             LocalizationService.LanguageKorean => "korean",
+            LocalizationService.LanguageThai => "thai",
             _ => null,
         };
     }

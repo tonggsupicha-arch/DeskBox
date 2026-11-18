@@ -280,6 +280,7 @@ public sealed class SettingsService
     public const string LanguageBengali = "bn-BD";
     public const string LanguageRussian = "ru-RU";
     public const string LanguageKorean = "ko-KR";
+    public const string LanguageThai = "th-TH";
     public const double DefaultWidgetWidth = 280;
     public const double DefaultWidgetHeight = 400;
     public const bool DefaultGlobalHotkeyEnabled = true;
@@ -3070,7 +3071,7 @@ settings.FocusClickedWidgetOnRaise = false;
         }
 
         if (settings.Language is not (LanguageSystem or LanguageChinese or LanguageChineseTraditional or LanguageEnglish or LanguageJapanese or LanguageGerman or LanguagePortuguese
-            or LanguageHindi or LanguageSpanish or LanguageFrench or LanguageArabic or LanguageBengali or LanguageRussian or LanguageKorean))
+            or LanguageHindi or LanguageSpanish or LanguageFrench or LanguageArabic or LanguageBengali or LanguageRussian or LanguageKorean or LanguageThai))
         {
             settings.Language = LanguageSystem;
             changed = true;

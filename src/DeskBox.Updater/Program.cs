@@ -39,6 +39,7 @@ internal static class Program
         "bengali",
         "russian",
         "korean",
+        "thai",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
     private const string InstallStateRegistryPath = @"Software\DeskBox\DirectInstall";
     private const string UninstallRegistryPath =

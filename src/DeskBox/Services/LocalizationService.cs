@@ -23,6 +23,7 @@ public sealed class LocalizationService
     public const string LanguageBengali = SettingsService.LanguageBengali;
     public const string LanguageRussian = SettingsService.LanguageRussian;
     public const string LanguageKorean = SettingsService.LanguageKorean;
+    public const string LanguageThai = SettingsService.LanguageThai;
 
     private readonly SettingsService _settingsService;
 
@@ -84,6 +85,7 @@ public sealed class LocalizationService
         LanguageBengali => "bn",
         LanguageRussian => "ru",
         LanguageKorean => "ko",
+        LanguageThai => "th",
         _ => "en"
     };
 
@@ -102,7 +104,8 @@ public sealed class LocalizationService
         LanguageArabic,
         LanguageBengali,
         LanguageRussian,
-        LanguageKorean
+        LanguageKorean,
+        LanguageThai
     ];
 
     public string GetLanguageDisplayName(string language)
@@ -122,6 +125,7 @@ public sealed class LocalizationService
             LanguageBengali => "বাংলা",
             LanguageRussian => "Русский",
             LanguageKorean => "한국어",
+            LanguageThai => "ไทย",
             _ => T("Language.System")
         };
     }
@@ -202,6 +206,7 @@ public sealed class LocalizationService
             LanguageBengali => BnBd,
             LanguageRussian => RuRu,
             LanguageKorean => KoKr,
+            LanguageThai => ThTh,
             _ => IsEnglish ? EnUs : ZhCn
         };
         
@@ -238,7 +243,7 @@ public sealed class LocalizationService
     public static string NormalizeLanguageSetting(string? language)
     {
         return language is LanguageChinese or LanguageChineseTraditional or LanguageEnglish or LanguageJapanese or LanguageGerman or LanguagePortuguese
-            or LanguageHindi or LanguageSpanish or LanguageFrench or LanguageArabic or LanguageBengali or LanguageRussian or LanguageKorean
+            or LanguageHindi or LanguageSpanish or LanguageFrench or LanguageArabic or LanguageBengali or LanguageRussian or LanguageKorean or LanguageThai
             ? language
             : LanguageSystem;
     }
@@ -272,6 +277,8 @@ public sealed class LocalizationService
             return LanguageRussian;
         if (name.StartsWith("ko", StringComparison.OrdinalIgnoreCase))
             return LanguageKorean;
+        if (name.StartsWith("th", StringComparison.OrdinalIgnoreCase))
+            return LanguageThai;
         return LanguageEnglish;
     }
 
@@ -317,7 +324,8 @@ public sealed class LocalizationService
                     || value == LanguageArabic
                     || value == LanguageBengali
                     || value == LanguageRussian
-                    || value == LanguageKorean))
+                    || value == LanguageKorean
+                    || value == LanguageThai))
             {
                 return value;
             }
@@ -344,6 +352,7 @@ public sealed class LocalizationService
     private static Dictionary<string, string>? _bnBd;
     private static Dictionary<string, string>? _ruRu;
     private static Dictionary<string, string>? _koKr;
+    private static Dictionary<string, string>? _thTh;
     private static readonly object s_loadLock = new();
 
     private static Dictionary<string, string> ZhCn
@@ -515,6 +524,19 @@ public sealed class LocalizationService
         }
     }
 
+    private static Dictionary<string, string> ThTh
+    {
+        get
+        {
+            if (_thTh is not null) return _thTh;
+            lock (s_loadLock)
+            {
+                _thTh ??= LoadStringResource("DeskBox.Strings.th-TH.json");
+            }
+            return _thTh;
+        }
+    }
+
     private static Dictionary<string, string> LoadStringResource(string resourceName)
     {
         var assembly = Assembly.GetExecutingAssembly();
@@ -548,7 +570,8 @@ public sealed class LocalizationService
             CaptureAotSmokeResource("ar-SA", ArSa),
             CaptureAotSmokeResource("bn-BD", BnBd),
             CaptureAotSmokeResource("ru-RU", RuRu),
-            CaptureAotSmokeResource("ko-KR", KoKr)
+            CaptureAotSmokeResource("ko-KR", KoKr),
+            CaptureAotSmokeResource("th-TH", ThTh)
         ];
     }
 

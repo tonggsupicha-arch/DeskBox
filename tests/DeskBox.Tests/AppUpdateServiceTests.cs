@@ -532,6 +532,7 @@ public sealed class AppUpdateServiceTests : IDisposable
         { LocalizationService.LanguageBengali, "bengali" },
         { LocalizationService.LanguageRussian, "russian" },
         { LocalizationService.LanguageKorean, "korean" },
+        { LocalizationService.LanguageThai, "thai" },
     };
 
     [Theory]

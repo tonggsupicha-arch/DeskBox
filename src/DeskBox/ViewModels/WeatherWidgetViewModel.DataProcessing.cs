@@ -600,6 +600,7 @@ public sealed partial class WeatherWidgetViewModel
                 "bn-BD" => new System.Globalization.CultureInfo("bn-BD"),
                 "ru-RU" => new System.Globalization.CultureInfo("ru-RU"),
                 "ko-KR" => new System.Globalization.CultureInfo("ko-KR"),
+                "th-TH" => new System.Globalization.CultureInfo("th-TH"),
                 _ => new System.Globalization.CultureInfo("en-US")
             };
             return dt.ToString("ddd", culture);
