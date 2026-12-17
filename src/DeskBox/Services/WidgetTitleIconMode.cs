@@ -213,6 +213,7 @@ public static class WidgetTitleIconKindNames
             WidgetKind.SystemMonitor => SystemMonitor,
             WidgetKind.Custom => Custom,
             WidgetKind.Clipboard => Clipboard,
+            WidgetKind.TongTemp => SystemMonitor,
             _ => Default
         };
     }

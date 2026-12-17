@@ -157,6 +157,7 @@ public static class FeatureWidgetSettings
             WidgetKind.Custom => HasLiveWidget(settings, WidgetKind.Custom),
             WidgetKind.Clipboard => HasLiveWidget(settings, WidgetKind.Clipboard) ||
                 (IsEnabled(settings, WidgetKind.QuickCapture) && settings.QuickCapture.QuickCaptureClipboardEnabled),
+            WidgetKind.TongTemp => HasLiveWidget(settings, WidgetKind.TongTemp),
             WidgetKind.Search => HasLiveWidget(settings, WidgetKind.Search),
             _ => false
         };

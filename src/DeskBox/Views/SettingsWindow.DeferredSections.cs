@@ -193,6 +193,11 @@ public sealed partial class SettingsWindow
                 ViewModel.ClipboardSettingsRefreshRequested -= RefreshLiveClipboardSettingsSection;
                 ViewModel.ClipboardSettingsRefreshRequested += RefreshLiveClipboardSettingsSection;
                 break;
+            case TongTempSettingsSection tongTempSettings:
+                tongTempSettings.Configure(_settingsService, _localizationService, _widgetActions);
+                tongTempSettings.ResetTongTempRequested -= OnFeatureSubPageWidgetReset;
+                tongTempSettings.ResetTongTempRequested += OnFeatureSubPageWidgetReset;
+                break;
         }
 
         if (sectionTag == "MusicSettings")

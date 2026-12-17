@@ -73,6 +73,11 @@ public sealed partial class WidgetManager
                 SetClipboardFeatureWidgetEnabledAsync,
                 () => HideAndCloseFeatureWidgetAsync(WidgetKind.Clipboard)),
             new(
+                WidgetKind.TongTemp,
+                async _ => await CreateSingletonContentFeatureWidgetAsync(WidgetKind.TongTemp),
+                SetTongTempFeatureWidgetEnabledAsync,
+                () => HideAndCloseFeatureWidgetAsync(WidgetKind.TongTemp)),
+            new(
                 WidgetKind.Search,
                 async _ => await CreateSingletonContentFeatureWidgetAsync(WidgetKind.Search),
                 SetSearchFeatureWidgetEnabledAsync,
@@ -104,6 +109,7 @@ public sealed partial class WidgetManager
             WidgetKind.Glance => (360, 260),
             WidgetKind.Custom => (360, 460),
             WidgetKind.Clipboard => (320, 420),
+            WidgetKind.TongTemp => (360, 470),
             WidgetKind.Search => (420, 290),
             _ => (
                 _settingsService.Settings.WidgetShell.DefaultWidgetWidth,
@@ -611,6 +617,7 @@ public sealed partial class WidgetManager
             WidgetKind.Glance => "Glance.Title",
             WidgetKind.Custom => "CustomWidget.Title",
             WidgetKind.Clipboard => "Clipboard.Title",
+            WidgetKind.TongTemp => "TongTemp.Title",
             WidgetKind.Search => "Search.Title",
             WidgetKind.Tags => "Tags.Title",
             WidgetKind.SystemMonitor => "SystemMonitor.Title",
@@ -668,6 +675,7 @@ public sealed partial class WidgetManager
                 WidgetKind.Glance => 360,
                 WidgetKind.Custom => 360,
                 WidgetKind.Clipboard => 320,
+                WidgetKind.TongTemp => 360,
                 WidgetKind.Search => 420,
                 _ => Math.Max(_settingsService.Settings.DefaultWidgetWidth, 320)
             },
@@ -678,6 +686,7 @@ public sealed partial class WidgetManager
                 WidgetKind.Glance => 260,
                 WidgetKind.Custom => 460,
                 WidgetKind.Clipboard => 420,
+                WidgetKind.TongTemp => 470,
                 WidgetKind.Search => 290,
                 _ => Math.Max(_settingsService.Settings.DefaultWidgetHeight, 360)
             }
@@ -2598,6 +2607,10 @@ public sealed partial class WidgetManager
                         !string.IsNullOrWhiteSpace(settingsDir) ? Path.Combine(settingsDir, "clipboard") : null);
                 }
             }
+            else if (kind == WidgetKind.TongTemp)
+            {
+                TongTempSecretStore.Shared.Clear();
+            }
 
             await CommitFeatureWidgetStateAsync(kind, false);
             var config = configs.FirstOrDefault(widget => !IsDeleted(widget.Id)) ??
@@ -2898,6 +2911,11 @@ public sealed partial class WidgetManager
     private Task SetClipboardFeatureWidgetEnabledAsync(bool enabled, bool reveal)
     {
         return SetContentFeatureWidgetEnabledAsync(WidgetKind.Clipboard, enabled, reveal);
+    }
+
+    private Task SetTongTempFeatureWidgetEnabledAsync(bool enabled, bool reveal)
+    {
+        return SetContentFeatureWidgetEnabledAsync(WidgetKind.TongTemp, enabled, reveal);
     }
 
     private Task SetSearchFeatureWidgetEnabledAsync(bool enabled, bool reveal)

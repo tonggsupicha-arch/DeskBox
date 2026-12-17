@@ -664,6 +664,14 @@ public sealed partial class WidgetManager
                     request.ShowRaisedWhileInitializing,
                     request.CancellationToken)),
             new(
+                WidgetKind.TongTemp,
+                async request => await CreateContentWidgetFromConfigAsync(
+                    request.Config,
+                    request.KeepPreparedForAnimation,
+                    request.RevealAfterCreate,
+                    request.ShowRaisedWhileInitializing,
+                    request.CancellationToken)),
+            new(
                 WidgetKind.Search,
                 async request => await CreateContentWidgetFromConfigAsync(
                     request.Config,

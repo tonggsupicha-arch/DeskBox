@@ -151,6 +151,20 @@ public sealed class WidgetContentFactory
             ChromeCategory: WidgetChromeCategory.Interactive,
             DefaultChromeMode: WidgetChromeMode.Standard),
         new(
+            WidgetKind.TongTemp,
+            "TONG-TEMP",
+            "\uE9CA",
+            WidgetContentStage.Implemented,
+            CanShowInCreateEntry: false,
+            WidgetContentAvailability.Available,
+            "WidgetContent.TongTemp.StatusLabel",
+            "WidgetContent.TongTemp.StatusDescription",
+            HasSettingsPage: true,
+            IsFeatureWidget: true,
+            SettingsSectionTag: "TongTempSettings",
+            ChromeCategory: WidgetChromeCategory.Interactive,
+            DefaultChromeMode: WidgetChromeMode.Standard),
+        new(
             WidgetKind.Search,
             "Search",
             "\uE721",
@@ -307,6 +321,7 @@ public sealed class WidgetContentFactory
             new GlanceWidgetContentProvider(),
             new CustomWidgetContentProvider(),
             new ClipboardWidgetContentProvider(),
+            new TongTempWidgetContentProvider(),
             new SearchWidgetContentProvider(),
             new PlaceholderWidgetContentProvider(WidgetKind.Tags),
             new PlaceholderWidgetContentProvider(WidgetKind.SystemMonitor)

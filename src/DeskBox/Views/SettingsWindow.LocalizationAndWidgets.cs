@@ -128,6 +128,11 @@ public sealed partial class SettingsWindow
         {
             clipboardSection.RefreshFromSettings();
         }
+        if (_settingsSectionElements.TryGetValue("TongTempSettings", out FrameworkElement? tongTemp) &&
+            tongTemp is DeskBox.Views.SettingsSections.TongTempSettingsSection tongTempSection)
+        {
+            tongTempSection.RefreshFromSettings();
+        }
         SyncCapsuleModeEntryCard(reloadOptions: true);
         SyncMaintenanceEntryCards();
         RefreshAiSettingsEntrySummary();

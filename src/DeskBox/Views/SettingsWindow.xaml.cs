@@ -114,6 +114,7 @@ public sealed partial class SettingsWindow : Window
             ["WeatherSettings"] = new("WeatherSettings", "Settings.Weather.Title", "FeatureWidgets", "FeatureWidgets"),
             ["GlanceSettings"] = new("GlanceSettings", "Glance.Settings.Title", "FeatureWidgets", "FeatureWidgets"),
             ["ClipboardSettings"] = new("ClipboardSettings", "Clipboard.Settings.Title", "FeatureWidgets", "FeatureWidgets"),
+            ["TongTempSettings"] = new("TongTempSettings", "TongTemp.Settings.Title", "FeatureWidgets", "FeatureWidgets"),
             ["SearchSettings"] = new("SearchSettings", "Settings.Search.Title", null, "SearchSettings"),
             ["Maintenance"] = new("Maintenance", "Settings.Section.Maintenance", null, "Maintenance"),
             ["About"] = new("About", "Settings.Nav.About", null, "About")

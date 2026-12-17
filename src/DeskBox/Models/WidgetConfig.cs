@@ -321,7 +321,10 @@ public enum WidgetKind
     Custom,
 
     /// <summary>First-party clipboard history and snippet shelf widget.</summary>
-    Clipboard
+    Clipboard,
+
+    /// <summary>Private DPAPI-encrypted server temperature and AC control widget (TONG-TEMP).</summary>
+    TongTemp
 }
 
 /// <summary>

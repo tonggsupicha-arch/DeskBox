@@ -10,6 +10,7 @@ public static class WidgetCompactPrivacyPolicy
             WidgetKind.Todo or
             WidgetKind.QuickCapture or
             WidgetKind.Clipboard or
+            WidgetKind.TongTemp or
             WidgetKind.Search or
             WidgetKind.Music;
 

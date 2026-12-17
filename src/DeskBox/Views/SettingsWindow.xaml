@@ -2521,6 +2521,9 @@
                     <DataTemplate x:Key="ClipboardSettingsSectionTemplate" x:DataType="viewModels:SettingsViewModel">
                         <sections:ClipboardSettingsSection x:Name="ClipboardSettingsSection" Visibility="Collapsed" ResetClipboardRequested="OnFeatureSubPageWidgetReset" />
                     </DataTemplate>
+                    <DataTemplate x:Key="TongTempSettingsSectionTemplate" x:DataType="viewModels:SettingsViewModel">
+                        <sections:TongTempSettingsSection x:Name="TongTempSettingsSection" Visibility="Collapsed" ResetTongTempRequested="OnFeatureSubPageWidgetReset" />
+                    </DataTemplate>
                     <DataTemplate x:Key="SearchSettingsSectionTemplate" x:DataType="viewModels:SettingsViewModel">
                         <sections:SearchSettingsSection x:Name="SearchSettingsSection" Visibility="Collapsed" />
                     </DataTemplate>

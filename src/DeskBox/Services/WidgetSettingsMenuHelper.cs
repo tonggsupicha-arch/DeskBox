@@ -28,6 +28,7 @@ internal static class WidgetSettingsMenuHelper
         WidgetKind.Glance => "GlanceSettings",
         WidgetKind.Custom => "CustomWidgetSettings",
         WidgetKind.Clipboard => "ClipboardSettings",
+        WidgetKind.TongTemp => "TongTempSettings",
         WidgetKind.Search => "SearchSettings",
         _ => null
     };
@@ -46,6 +47,7 @@ internal static class WidgetSettingsMenuHelper
         WidgetKind.Glance => "Widget.Settings.Glance",
         WidgetKind.Custom => "Widget.Settings.CustomWidget",
         WidgetKind.Clipboard => "Widget.Settings.Clipboard",
+        WidgetKind.TongTemp => "Widget.Settings.TongTemp",
         WidgetKind.Search => "Widget.Settings.Search",
         _ => "Common.Configure"
     };
