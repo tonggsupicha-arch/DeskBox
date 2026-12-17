@@ -16,8 +16,9 @@ public partial class App
     // toggling: a reveal after a trim costs a 250-296 ms batch animation
     // (measured 2026-10-21, budget 16.7 ms) because SetProcessWorkingSetSize
     // keeps no resident floor — 30 s keeps every casual reveal rhythm out of
-    // the trim/refault loop while the drop still fires for real idle.
-    private const int ImmediateHiddenWorkingSetTrimGracePeriodMs = 30000;
+    // the trim/refault loop while the drop still fires for real idle. The
+    // user-selected idle trim delay (settings: 空闲时压缩内存占用) now replaces
+    // that fixed grace, the same as the quiescence quiet windows.
 
     // Mirrors the quiescence episode floor's semantics (skip an already-lean
     // process): an unconditional trim of a small working set buys no memory
@@ -27,8 +28,7 @@ public partial class App
     private readonly HiddenWorkingSetTrimTracker _immediateHiddenWorkingSetTrimTracker = new();
 
     private bool IsImmediateHiddenWorkingSetTrimEnabled =>
-        SettingsService.Settings.IdleWorkingSetTrimEnabled &&
-        SettingsService.Settings.ImmediateHiddenWorkingSetTrimEnabled;
+        SettingsService.Settings.Performance.IdleWorkingSetTrimEnabled;
 
     internal void ObserveWidgetVisibilityForImmediateWorkingSetTrim(
         WidgetMemoryVisibilitySnapshot visibility,
@@ -65,7 +65,7 @@ public partial class App
         }
 
         await manager.WaitForTrayAnimationsIdleAsync();
-        await Task.Delay(ImmediateHiddenWorkingSetTrimGracePeriodMs);
+        await Task.Delay(GetIdleWorkingSetTrimDelay());
         if (!_immediateHiddenWorkingSetTrimTracker.TryConsume(generation))
         {
             return;
@@ -88,10 +88,9 @@ public partial class App
             return;
         }
 
-        using var process = Process.GetCurrentProcess();
-        process.Refresh();
-        long workingSetBefore = process.WorkingSet64;
-        long privateBytesBefore = process.PrivateMemorySize64;
+        _ = Win32Helper.TryGetCurrentProcessMemoryBytes(
+            out long workingSetBefore,
+            out long privateBytesBefore);
         if (workingSetBefore < ImmediateHiddenWorkingSetFloorBytes)
         {
             _immediateHiddenWorkingSetTrimTracker.Complete(generation, trimmed: false);
@@ -106,14 +105,16 @@ public partial class App
         _immediateHiddenWorkingSetTrimTracker.Complete(generation, trimmed);
         CompleteWorkingSetTrim(trimmed, $"immediate-hidden:{reason}");
 
-        process.Refresh();
+        _ = Win32Helper.TryGetCurrentProcessMemoryBytes(
+            out long workingSetAfter,
+            out long privateBytesAfter);
         Log(
             $"[Memory] Immediate hidden working-set trim completed workingSetTrimmed={trimmed} " +
             $"durationMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} " +
             $"workingSetBeforeMB={workingSetBefore / (1024.0 * 1024):F1} " +
-            $"workingSetAfterMB={process.WorkingSet64 / (1024.0 * 1024):F1} " +
+            $"workingSetAfterMB={workingSetAfter / (1024.0 * 1024):F1} " +
             $"privateBeforeMB={privateBytesBefore / (1024.0 * 1024):F1} " +
-            $"privateAfterMB={process.PrivateMemorySize64 / (1024.0 * 1024):F1} " +
+            $"privateAfterMB={privateBytesAfter / (1024.0 * 1024):F1} " +
             $"loadedWidgets={visibility.LoadedWindowCount} logicalVisibleWidgets=0 nativeVisibleWidgets=0 " +
             $"forcedCollection=false fullViewRebuilds=0 trigger={reason}");
     }

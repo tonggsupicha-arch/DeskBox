@@ -73,7 +73,8 @@ public sealed class AppDiagnosticsService : IDisposable
             DegradedFolderCount: folderHealth.Count(item => item.Status == FolderWatcherHealth.Degraded),
             AccessDeniedFolderCount: folderHealth.Count(item => item.Status == FolderWatcherHealth.AccessDenied),
             EverythingState: everything?.State,
-            EverythingVersion: everything?.Version);
+            EverythingVersion: everything?.Version,
+            IsUIAccessActive: UIAccessRelayService.IsRelayActive);
     }
 
     /// <summary>
@@ -142,7 +143,8 @@ public sealed class AppDiagnosticsService : IDisposable
 
                     App.Log($"[Watchdog] UI thread unresponsive (miss #{missCount}), " +
                         $"handles={handleCount}, " +
-                        $"gen0={GC.CollectionCount(0)}, gen1={GC.CollectionCount(1)}, gen2={GC.CollectionCount(2)}");
+                        $"gen0={GC.CollectionCount(0)}, gen1={GC.CollectionCount(1)}, gen2={GC.CollectionCount(2)}, " +
+                        $"lastBreadcrumb={Platform.InteractionBreadcrumbRecorder.GetLatest() ?? "none"}");
 
                     if (missCount == 5)
                     {
@@ -214,4 +216,5 @@ public sealed record AppRuntimeHealthSnapshot(
     int DegradedFolderCount = 0,
     int AccessDeniedFolderCount = 0,
     EverythingConnectionState? EverythingState = null,
-    string? EverythingVersion = null);
+    string? EverythingVersion = null,
+    bool IsUIAccessActive = false);

@@ -45,10 +45,12 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
             shell.WidgetSnapSpacing,
             shell.KeepWidgetsVisibleOnShowDesktop,
             shell.WidgetLayerMode,
+            shell.DynamicClickRaiseScope,
             shell.ShowHoverButtons,
             shell.WidgetHoverButtonActions,
             performance.IdleWorkingSetTrimEnabled,
-            performance.ImmediateHiddenWorkingSetTrimEnabled);
+            performance.ImmediateHiddenWorkingSetTrimEnabled,
+            core.EnableShellContextMenu);
     }
 
     public InteractionPresentationSettings ReadInteractionPresentation()
@@ -56,11 +58,13 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
         WidgetShellSettingsSlice shell = _settings.Settings.WidgetShell;
         return new(
             SettingsService.NormalizeWidgetLayerModeSetting(shell.WidgetLayerMode),
+            SettingsService.NormalizeDynamicClickRaiseScopeSetting(shell.DynamicClickRaiseScope),
             shell.ResizeSnapEnabled,
             SettingsService.NormalizeWidgetSnapSpacing(shell.WidgetSnapSpacing),
             _settings.Settings.FileWidget.DoubleClickToOpen,
             shell.KeepWidgetsVisibleOnShowDesktop,
-            _settings.Settings.FileWidget.FileItemSystemContextMenuEnabled);
+            _settings.Settings.FileWidget.FileItemSystemContextMenuEnabled,
+            _settings.Settings.Core.EnableShellContextMenu);
     }
 
     public void SetAutoStart(bool value)
@@ -96,6 +100,15 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
         CoreSettingsSlice core = _settings.Settings.Core;
         if (core.AutoDownloadUpdates == value) return;
         core.AutoDownloadUpdates = value;
+        _settings.SaveDebounced();
+    }
+
+    public void SetAutoSwitchUpdateRoute(bool value)
+    {
+        ThrowIfStopped();
+        CoreSettingsSlice core = _settings.Settings.Core;
+        if (core.AutoSwitchUpdateRoute == value) return;
+        core.AutoSwitchUpdateRoute = value;
         _settings.SaveDebounced();
     }
 
@@ -173,6 +186,16 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
         _settings.SaveDebounced();
     }
 
+    public void SetDynamicClickRaiseScope(string? scope)
+    {
+        ThrowIfStopped();
+        string normalized = SettingsService.NormalizeDynamicClickRaiseScopeSetting(scope);
+        WidgetShellSettingsSlice shell = _settings.Settings.WidgetShell;
+        if (shell.DynamicClickRaiseScope == normalized) return;
+        shell.DynamicClickRaiseScope = normalized;
+        _settings.SaveDebounced();
+    }
+
     public void SetShowHoverButtons(bool value)
     {
         ThrowIfStopped();
@@ -207,6 +230,15 @@ public sealed class InteractionSettingsCoordinator : IInteractionSettings
         PerformanceSettingsSlice performance = _settings.Settings.Performance;
         if (performance.ImmediateHiddenWorkingSetTrimEnabled == value) return;
         performance.ImmediateHiddenWorkingSetTrimEnabled = value;
+        _settings.SaveDebounced();
+    }
+
+    public void SetEnableShellContextMenu(bool value)
+    {
+        ThrowIfStopped();
+        CoreSettingsSlice core = _settings.Settings.Core;
+        if (core.EnableShellContextMenu == value) return;
+        core.EnableShellContextMenu = value;
         _settings.SaveDebounced();
     }
 

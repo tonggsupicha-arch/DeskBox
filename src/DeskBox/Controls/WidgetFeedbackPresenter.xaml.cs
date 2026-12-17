@@ -40,6 +40,12 @@ public sealed partial class WidgetFeedbackPresenter : UserControl
             return;
         }
 
+        if (WidgetFeedbackPolicy.ShouldPreserveActiveAction(_current, request))
+        {
+            AnnounceToAutomation(request.Message, request.Severity);
+            return;
+        }
+
         _dismissCancellation?.Cancel();
         _dismissCancellation?.Dispose();
         _dismissCancellation = new CancellationTokenSource();
@@ -82,6 +88,11 @@ public sealed partial class WidgetFeedbackPresenter : UserControl
     /// </summary>
     private void AnnounceToAutomation(string message, WidgetFeedbackSeverity severity)
     {
+        if (!AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+        {
+            return;
+        }
+
         // CreatePeerForElement rather than FromElement alone: the peer may not
         // exist yet on the first toast (or right after Narrator activates),
         // and a missing peer would silently drop the announcement.
@@ -158,10 +169,14 @@ public sealed partial class WidgetFeedbackPresenter : UserControl
         }
 
         ActionButton.IsEnabled = false;
+        _current = null;
         try
         {
             await action();
-            Clear();
+            if (_current is null)
+            {
+                Clear();
+            }
         }
         catch (Exception ex)
         {

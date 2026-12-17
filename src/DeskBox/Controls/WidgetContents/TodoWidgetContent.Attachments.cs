@@ -13,23 +13,22 @@ public sealed partial class TodoWidgetContent
 {
     private async void DetailAddFileButton_Click(object sender, RoutedEventArgs e)
     {
-        if (ViewModel?.SelectedDetailItem is not { } item)
+        if (ViewModel is not { } vm || vm.SelectedDetailItem is not { } item)
         {
             return;
         }
 
         try
         {
-            IntPtr foreground = Win32Helper.GetForegroundWindow();
-            IntPtr owner = Win32Helper.GetAncestor(foreground, Win32Helper.GA_ROOT);
+            IntPtr owner = ResolveExportOwnerWindowHandle();
             IReadOnlyList<string> files =
                 await FileOpenPickerService.PickMultipleFilesAsync(
-                    owner == IntPtr.Zero ? foreground : owner,
+                    owner,
                     [],
                     PickerLocationId.Desktop);
             foreach (string file in files)
             {
-                await ViewModel.AddAttachmentPathAsync(item.Id, file);
+                await vm.AddAttachmentPathAsync(item.Id, file);
             }
         }
         catch (Exception ex)
@@ -50,17 +49,9 @@ public sealed partial class TodoWidgetContent
 
         try
         {
-            if (File.Exists(attachment.FilePath))
+            if (File.Exists(attachment.FilePath) || Directory.Exists(attachment.FilePath))
             {
-                StorageFile file = await StorageFile.GetFileFromPathAsync(attachment.FilePath);
-                await Launcher.LaunchFileAsync(file);
-                return;
-            }
-
-            if (Directory.Exists(attachment.FilePath))
-            {
-                StorageFolder folder = await StorageFolder.GetFolderFromPathAsync(attachment.FilePath);
-                await Launcher.LaunchFolderAsync(folder);
+                _ = await ShellLaunchService.OpenPathAsync(attachment.FilePath);
                 return;
             }
 

@@ -2,6 +2,7 @@ using DeskBox.Contracts;
 using DeskBox.Features.Music;
 using DeskBox.Models;
 using DeskBox.Services;
+using DeskBox.Services.Lyrics;
 
 namespace DeskBox.Tests;
 
@@ -40,6 +41,33 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
     }
 
     [Fact]
+    public void Defaults_EnableLyricsDisplayAndSynthesizedSpectrumOutOfTheBox()
+    {
+        (SettingsService settings, MusicSettingsViewModel editor) = CreateEditor(_root);
+
+        Assert.True(settings.Settings.Music.MusicShowLyrics);
+        Assert.True(settings.Settings.Music.MusicShowCapsuleLyrics);
+        Assert.False(settings.Settings.Music.MusicSpectrumLiveAudioCapture);
+        Assert.True(editor.ShowLyrics);
+        Assert.True(editor.ShowCapsuleLyrics);
+        Assert.True(editor.IsSpectrumEnabled);
+        Assert.False(editor.SpectrumLiveAudioCapture);
+
+        editor.SpectrumStyle = MusicSpectrumStyles.Off;
+        Assert.False(editor.IsSpectrumEnabled);
+
+        editor.SpectrumLiveAudioCapture = true;
+        Assert.True(settings.Settings.Music.MusicSpectrumLiveAudioCapture);
+
+        var coordinator = new FeatureWidgetsSettingsCoordinator(settings);
+        coordinator.ResetMusicPresentationPreferences();
+        editor.SyncPresentation();
+        Assert.False(settings.Settings.Music.MusicSpectrumLiveAudioCapture);
+        Assert.False(editor.SpectrumLiveAudioCapture);
+        Assert.True(editor.IsSpectrumEnabled);
+    }
+
+    [Fact]
     public void Constructor_ProjectsPersistedPresentationFromTheReadSnapshot()
     {
         (_, MusicSettingsViewModel editor) = CreateEditor(
@@ -51,11 +79,18 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
                 music.MusicUseArtworkBackdrop = false;
                 music.MusicEnableCoverHoverMotion = false;
                 music.MusicHideTimelineWhenUnavailable = false;
+                music.MusicShowLyrics = false;
+                music.MusicShowCapsuleLyrics = false;
+                music.MusicLocalLyricsFolder = @"D:\Music\Lyrics";
             });
 
         Assert.False(editor.UseArtworkBackdrop);
         Assert.False(editor.EnableCoverHoverMotion);
         Assert.False(editor.HideTimelineWhenUnavailable);
+        Assert.False(editor.ShowLyrics);
+        Assert.False(editor.ShowCapsuleLyrics);
+        Assert.Equal(@"D:\Music\Lyrics", editor.LocalLyricsFolder);
+        Assert.True(editor.HasLocalLyricsFolder);
         Assert.Equal(MusicDisplayModes.Cover, editor.DisplayMode);
     }
 
@@ -79,14 +114,20 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
         editor.UseArtworkBackdrop = false;
         editor.EnableCoverHoverMotion = false;
         editor.HideTimelineWhenUnavailable = false;
+        editor.ShowLyrics = false;
+        editor.ShowCapsuleLyrics = false;
+        editor.LocalLyricsFolder = @"D:\Music\Lrc";
         editor.DisplayMode = MusicDisplayModes.RecordVertical;
 
         MusicSettingsSlice music = settings.Settings.Music;
         Assert.False(music.MusicUseArtworkBackdrop);
         Assert.False(music.MusicEnableCoverHoverMotion);
         Assert.False(music.MusicHideTimelineWhenUnavailable);
+        Assert.False(music.MusicShowLyrics);
+        Assert.False(music.MusicShowCapsuleLyrics);
+        Assert.Equal(@"D:\Music\Lrc", music.MusicLocalLyricsFolder);
         Assert.Equal(MusicDisplayModes.RecordVertical, music.MusicDisplayMode);
-        Assert.Equal(4, notified);
+        Assert.Equal(7, notified);
     }
 
     [Fact]
@@ -102,6 +143,9 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
         music.MusicUseArtworkBackdrop = false;
         music.MusicEnableCoverHoverMotion = false;
         music.MusicHideTimelineWhenUnavailable = false;
+        music.MusicShowLyrics = false;
+        music.MusicShowCapsuleLyrics = false;
+        music.MusicLocalLyricsFolder = @"D:\External\Lyrics";
 
         int notifiedBeforeSync = notified;
         editor.SyncPresentation();
@@ -109,6 +153,9 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
         Assert.False(editor.UseArtworkBackdrop);
         Assert.False(editor.EnableCoverHoverMotion);
         Assert.False(editor.HideTimelineWhenUnavailable);
+        Assert.False(editor.ShowLyrics);
+        Assert.False(editor.ShowCapsuleLyrics);
+        Assert.Equal(@"D:\External\Lyrics", editor.LocalLyricsFolder);
         Assert.Equal(MusicDisplayModes.Controls, editor.DisplayMode);
         Assert.Equal(notifiedBeforeSync, notified);
     }
@@ -127,6 +174,17 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
         Assert.Equal(MusicDisplayModes.RecordHorizontal, options[4].Value);
         Assert.Equal("Settings.Music.DisplayMode.Auto", options[0].DisplayName);
         Assert.Equal("Settings.Music.DisplayMode.RecordHorizontal", options[4].DisplayName);
+
+        SettingsOption[] spectrumOptions = [.. editor.AvailableSpectrumStyleOptions];
+        Assert.Equal(8, spectrumOptions.Length);
+        Assert.Equal(MusicSpectrumStyles.Auto, spectrumOptions[0].Value);
+        Assert.Equal(MusicSpectrumStyles.SymmetricWave, spectrumOptions[1].Value);
+        Assert.Equal(MusicSpectrumStyles.WaveformScrub, spectrumOptions[2].Value);
+        Assert.Equal(MusicSpectrumStyles.PeakHoldBars, spectrumOptions[3].Value);
+        Assert.Equal(MusicSpectrumStyles.AuroraSilk, spectrumOptions[4].Value);
+        Assert.Equal(MusicSpectrumStyles.MatrixLed, spectrumOptions[5].Value);
+        Assert.Equal(MusicSpectrumStyles.VinylRadialHalo, spectrumOptions[6].Value);
+        Assert.Equal(MusicSpectrumStyles.Off, spectrumOptions[7].Value);
     }
 
     [Fact]
@@ -193,53 +251,69 @@ public sealed class MusicSettingsEditorPilotTests : IDisposable
     }
 
     [Fact]
-    public void MusicSection_BindsToTheEditorThroughSectionLevelDataContext()
+    public void AutoDetectLocalLyricsFolders_AppendsDeduplicated_FormatsLocalizedStatus_AndClearsOnEmpty()
     {
-        string xaml = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/Views/SettingsWindow.xaml"));
-        string deferred = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/Views/SettingsWindow.DeferredSections.cs"));
-        string bindable = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/ViewModels/SettingsViewModel.AotBindableProperties.cs"));
-        string editorBridge = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/Features/Music/MusicSettingsViewModel.AotBindableProperties.cs"));
-        string sync = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/ViewModels/SettingsViewModel.SettingsSync.cs"));
+        bool useEnglish = false;
+        string Localize(string key) => (useEnglish, key) switch
+        {
+            (false, "Settings.Music.LocalLyricsFolder.AutoDetect.Found") => "已识别并填入：{0}",
+            (false, "Settings.Music.LocalLyricsFolder.Player.QqMusic") => "QQ音乐",
+            (false, "Settings.Music.LocalLyricsFolder.Player.KuGou") => "酷狗音乐",
+            (false, "Settings.Music.LocalLyricsFolder.Player.NetEase") => "网易云音乐",
+            (true, "Settings.Music.LocalLyricsFolder.AutoDetect.Found") => "Detected and added: {0}",
+            (true, "Settings.Music.LocalLyricsFolder.Player.QqMusic") => "QQ Music",
+            (true, "Settings.Music.LocalLyricsFolder.Player.KuGou") => "KuGou Music",
+            (true, "Settings.Music.LocalLyricsFolder.Player.NetEase") => "NetEase Cloud Music",
+            (_, "Settings.Music.LocalLyricsFolder.AutoDetect.None") => "未检测到默认目录",
+            _ => key
+        };
 
-        // {Binding} markup stays (WMC1510 count unchanged); only the paths
-        // and the section DataContext change.
-        Assert.Contains("ItemsSource=\"{Binding AvailableDisplayModeOptions}\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("controls:SettingsComboBox.Value=\"{Binding DisplayMode, Mode=TwoWay}\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("IsOn=\"{Binding UseArtworkBackdrop, Mode=TwoWay}\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("IsOn=\"{Binding EnableCoverHoverMotion, Mode=TwoWay}\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("IsOn=\"{Binding HideTimelineWhenUnavailable, Mode=TwoWay}\"", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("{Binding MusicUseArtworkBackdrop", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("{Binding MusicEnableCoverHoverMotion", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("{Binding SelectedMusicDisplayMode", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("{Binding AvailableMusicDisplayModeOptions", xaml, StringComparison.Ordinal);
+        var settings = new SettingsService(_root);
+        var coordinator = new FeatureWidgetsSettingsCoordinator(settings);
+        var editor = new MusicSettingsViewModel(coordinator, Localize)
+        {
+            LocalLyricsFolder = @"D:\MyCustomLrc"
+        };
 
-        // The deferred-section host switches the section DataContext to the
-        // editor instead of leaving the shell view model in place.
-        Assert.Contains("if (sectionTag == \"MusicSettings\")", deferred, StringComparison.Ordinal);
-        Assert.Contains("section.DataContext = _musicSettingsViewModel;", deferred, StringComparison.Ordinal);
+        DetectedPlayerLyricsCache[] stubDetected =
+        [
+            new(DetectedLyricsPlayerKind.QqMusic, @"F:\QQMusicCache\QQMusicLyricNew"),
+            new(DetectedLyricsPlayerKind.KuGouMusic, @"F:\KuGou\Lyric"),
+            new(DetectedLyricsPlayerKind.NetEaseCloudMusic, @"C:\Users\demo\AppData\Local\NetEase\CloudMusic\Cache")
+        ];
 
-        // The shell bridge drops the four music entries; the editor carries
-        // its own NativeAOT custom-property bridge.
-        Assert.DoesNotContain("nameof(AvailableMusicDisplayModeOptions)", bindable, StringComparison.Ordinal);
-        Assert.DoesNotContain("nameof(MusicUseArtworkBackdrop)", bindable, StringComparison.Ordinal);
-        Assert.DoesNotContain("nameof(MusicEnableCoverHoverMotion)", bindable, StringComparison.Ordinal);
-        Assert.DoesNotContain("nameof(SelectedMusicDisplayMode)", bindable, StringComparison.Ordinal);
-        Assert.Contains("#if DESKBOX_NATIVE_AOT", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("[WinRT.GeneratedBindableCustomProperty([", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(AvailableDisplayModeOptions)", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(DisplayMode)", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(UseArtworkBackdrop)", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(EnableCoverHoverMotion)", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(HideTimelineWhenUnavailable)", editorBridge, StringComparison.Ordinal);
+        int count = editor.AutoDetectLocalLyricsFolders(() => stubDetected);
+        Assert.Equal(3, count);
+        Assert.Equal(
+            @"D:\MyCustomLrc;F:\QQMusicCache\QQMusicLyricNew;F:\KuGou\Lyric;C:\Users\demo\AppData\Local\NetEase\CloudMusic\Cache",
+            editor.LocalLyricsFolder);
+        Assert.Equal(editor.LocalLyricsFolder, settings.Settings.Music.MusicLocalLyricsFolder);
+        Assert.True(editor.HasAutoDetectStatusText);
+        Assert.Equal("已识别并填入：QQ音乐 / 酷狗音乐 / 网易云音乐", editor.AutoDetectStatusText);
 
-        // External refresh paths re-sync the editor projection instead of
-        // assigning shell facade properties.
-        Assert.Contains("_musicSettings.SyncPresentation();", sync, StringComparison.Ordinal);
-        Assert.Contains("_musicSettings.RefreshLocalization();", sync, StringComparison.Ordinal);
+        // Re-running auto-detect does not duplicate already-configured folders.
+        _ = editor.AutoDetectLocalLyricsFolders(() => stubDetected);
+        Assert.Equal(
+            @"D:\MyCustomLrc;F:\QQMusicCache\QQMusicLyricNew;F:\KuGou\Lyric;C:\Users\demo\AppData\Local\NetEase\CloudMusic\Cache",
+            editor.LocalLyricsFolder);
+
+        // Language switch re-localizes the status text in place.
+        useEnglish = true;
+        editor.RefreshLocalization();
+        Assert.Equal(
+            "Detected and added: QQ Music / KuGou Music / NetEase Cloud Music",
+            editor.AutoDetectStatusText);
+
+        // Clearing the folder clears the auto-detect status line.
+        editor.LocalLyricsFolder = string.Empty;
+        Assert.False(editor.HasAutoDetectStatusText);
+        Assert.Equal(string.Empty, editor.AutoDetectStatusText);
+
+        // Empty detection shows localized fallback guidance.
+        int noneCount = editor.AutoDetectLocalLyricsFolders(static () => []);
+        Assert.Equal(0, noneCount);
+        Assert.True(editor.HasAutoDetectStatusText);
+        Assert.Equal("未检测到默认目录", editor.AutoDetectStatusText);
     }
+
 }

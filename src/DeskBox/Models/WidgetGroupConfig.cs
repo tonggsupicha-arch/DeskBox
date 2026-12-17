@@ -35,6 +35,12 @@ public sealed class WidgetGroupConfig
 
     public double PositionMarginY { get; set; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? LastUserPlacementUtc { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LastUserPlacementTopologyKey { get; set; }
+
     public string? PositionMonitorKey { get; set; }
 
     public string? PositionMonitorDeviceName { get; set; }
@@ -120,4 +126,8 @@ public sealed class WidgetGroupConfig
 
     /// <summary>Shared expand/collapse behavior override. "System" keeps the app default.</summary>
     public string CollapseBehavior { get; set; } = "System";
+
+    /// <summary>Shared expansion direction override. Null follows the app default.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CompactExpansionDirection { get; set; }
 }

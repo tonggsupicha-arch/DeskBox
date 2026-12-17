@@ -3,13 +3,15 @@ using DeskBox.Services;
 
 namespace DeskBox.Models;
 
-public class OrganizationHistoryEntry
+public sealed class OrganizationHistoryEntry
 {
     public string Id { get; set; } = Guid.NewGuid().ToString();
 
     public DateTime TimestampUtc { get; set; } = DateTime.UtcNow;
 
     public string WidgetId { get; set; } = string.Empty;
+
+    public string? SourceWidgetId { get; set; }
 
     public string WidgetName { get; set; } = string.Empty;
 
@@ -61,6 +63,7 @@ public class OrganizationHistoryEntry
             ? Localize("History.Title.CopyToManaged")
             : Localize("History.Title.MoveToManaged"),
         OrganizationActionType.MoveBackToDesktop => Localize("History.Title.MoveBackToDesktop"),
+        OrganizationActionType.ShortcutAutoUpdate => Localize("History.Title.ShortcutAutoUpdate"),
         _ => Localize("History.Title.DesktopOrganization")
     };
 
@@ -87,7 +90,7 @@ public class OrganizationHistoryEntry
     }
 
     [JsonIgnore]
-    public string DisplayTimeText => TimestampUtc.ToLocalTime().ToString("MM-dd HH:mm");
+    public string DisplayTimeText => TimestampUtc.ToLocalTime().ToString("MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
 
     [JsonIgnore]
     public string DisplayDetail
@@ -148,7 +151,7 @@ public class OrganizationHistoryEntry
     }
 }
 
-public class OrganizationHistoryItem
+public sealed class OrganizationHistoryItem
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public DesktopOrganizationSourceScope SourceScope { get; set; }
@@ -194,6 +197,9 @@ public sealed class OrganizationHistoryTarget
     public string DirectoryPath { get; set; } = string.Empty;
 
     public bool WasCreated { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool DirectoryWasCreated { get; set; }
 }
 
 public static class OrganizationActionType
@@ -201,6 +207,7 @@ public static class OrganizationActionType
     public const string ManagedDrop = "ManagedDrop";
     public const string MoveBackToDesktop = "MoveBackToDesktop";
     public const string DesktopOrganization = "DesktopOrganization";
+    public const string ShortcutAutoUpdate = "ShortcutAutoUpdate";
 }
 
 /// <summary>
@@ -216,4 +223,6 @@ public sealed class OrganizerOperationResult
     public OrganizationHistoryEntry History { get; init; } = new();
 
     public List<OrganizationHistoryItem> CompletedItems { get; init; } = [];
+
+    public int SkippedItemCount { get; init; }
 }

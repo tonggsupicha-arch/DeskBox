@@ -1,4 +1,5 @@
 using DeskBox.Services;
+using DeskBox.Services.DesktopOrganization;
 
 namespace DeskBox.Tests;
 
@@ -17,15 +18,22 @@ internal static class TestOrganizerServices
         SettingsService settingsService,
         FileService fileService,
         Func<string>? desktopPathProvider = null,
-        string? recoveryJournalPath = null)
+        string? recoveryJournalPath = null,
+        DesktopIconPositionService? desktopIconPositions = null,
+        DesktopAutoOrganizationSuppressionRegistry? suppressionRegistry = null,
+        string? shortcutBackupRootPath = null,
+        Func<string, ShortcutMetadataSnapshot?>? shortcutMetadataReader = null)
     {
         return new OrganizerService(
             settingsService,
             fileService,
             desktopPathProvider,
-            new DesktopAutoOrganizationSuppressionRegistry(
+            suppressionRegistry ?? new DesktopAutoOrganizationSuppressionRegistry(
                 ledgerPath: NewTempStorePath("suppressions")),
-            recoveryJournalPath ?? NewTempStorePath("recovery"));
+            recoveryJournalPath ?? NewTempStorePath("recovery"),
+            desktopIconPositions,
+            shortcutBackupRootPath,
+            shortcutMetadataReader);
     }
 
     private static string NewTempStorePath(string role) => Path.Combine(

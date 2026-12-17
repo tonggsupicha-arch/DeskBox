@@ -24,6 +24,22 @@ namespace DeskBox.Views;
 public abstract partial class WidgetWindowBase
 {
     private bool _desktopPinnedInputActivationInProgress;
+    private bool _hasDeferredDesktopPinnedRestoreForTextInput;
+    private bool _desktopPinnedActivationQueued;
+    private long _desktopPinnedActivationSequence;
+    private string _desktopPinnedQueuedReason = string.Empty;
+    private bool _desktopPinnedQueuedIsKeyboard;
+    private bool _desktopPinnedQueuedExpectTextInput;
+    private IntPtr _desktopPinnedQueuedForegroundAtEnqueue;
+    private bool _pendingExplicitKeyboardInput;
+    private bool _pendingExplicitExpectTextInput;
+    private bool _activeDesktopPinnedRequestIsKeyboard;
+    private bool _activeDesktopPinnedRequestExpectTextInput;
+    private bool _dynamicKeyboardActivationQueued;
+    private string _dynamicKeyboardQueuedReason = string.Empty;
+    private IntPtr _dynamicKeyboardQueuedForegroundAtEnqueue;
+    private IntPtr _lastCornerPreferenceHwnd;
+    private int _lastAppliedWindowCornerPreference = -1;
 
     // WM_MOUSEACTIVATE suppression runs before the same click is routed to
     // XAML, so without this stamp one suppressed click would run the bottom
@@ -31,8 +47,17 @@ public abstract partial class WidgetWindowBase
     // only needs to cover the native-message → XAML-dispatch hop of a single
     // click; anything older is a genuinely new click.
     private long _desktopPinnedNativeSuppressionTimestamp;
+    private long _lastDirectMouseActivateTick;
     private static readonly long DesktopPinnedNativeSuppressionWindowTicks =
         TimeSpan.FromMilliseconds(150).Ticks;
+
+    protected void ApplyLocalizedFlowDirection()
+    {
+        string effectiveCulture = LocalizationService.ResolveEffectiveCultureName(SettingsService.Settings.Core.Language);
+        RootElement.FlowDirection = CustomWidgetLocaleCatalog.IsRightToLeftCulture(effectiveCulture)
+            ? FlowDirection.RightToLeft
+            : FlowDirection.LeftToRight;
+    }
 
     protected void ConfigureWindowCore()
     {
@@ -42,13 +67,7 @@ public abstract partial class WidgetWindowBase
             _isTrackedForDiagnostics = true;
         }
 
-        if (AppWindow.Presenter is OverlappedPresenter presenter)
-        {
-            presenter.SetBorderAndTitleBar(false, false);
-            presenter.IsResizable = false;
-            presenter.IsMaximizable = false;
-            presenter.IsMinimizable = false;
-        }
+        WindowShellState.TryApplyBorderlessOverlappedPresenter(AppWindow);
 
         int exStyle = Win32Helper.GetWindowLong(HWnd, Win32Helper.GWL_EXSTYLE);
         exStyle |= Win32Helper.WS_EX_TOOLWINDOW;
@@ -56,6 +75,7 @@ public abstract partial class WidgetWindowBase
 
         InstallDesktopPinnedActivationGuard();
         InstallDesktopPinnedPointerRouting();
+        ApplyLocalizedFlowDirection();
         ConfigureWindowExtra();
 
         int style = Win32Helper.GetWindowLong(HWnd, Win32Helper.GWL_STYLE);
@@ -77,54 +97,85 @@ public abstract partial class WidgetWindowBase
             (int)Math.Round(config.Y),
             (int)Math.Round(config.Width),
             (int)Math.Round(config.Height));
-        var initCenter = new PointInt32(
-            initBounds.X + Math.Max(1, initBounds.Width) / 2,
-            initBounds.Y + Math.Max(1, initBounds.Height) / 2);
+
+
+
         // The display-area lookup can come back empty while the topology is in
         // flux; falling back to the configured bounds keeps the widget instead
         // of failing its construction.
-        var workArea = DisplayArea.GetFromPoint(
-            initCenter,
-            DisplayAreaFallback.Nearest)?.WorkArea;
-        var bounds = workArea is { } resolvedWorkArea
-            ? WidgetPositioningService.ResolveBounds(
-                config,
-                resolvedWorkArea,
-                WidgetPositioningService.GetAvailableWorkAreas())
-            : initBounds;
+
+
+
+        bool placementFellBack = false;
+        RectInt32 bounds;
+        try
+        {
+            bounds = WidgetPositioningService.ResolveBoundsForCurrentTopology(config, out placementFellBack);
+        }
+        catch
+        {
+            bounds = initBounds;
+            placementFellBack = true;
+        }
+
+
+
+
+
         bounds = ExpandContentBoundsToHost(bounds);
-        ApplyWindowBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height, persist: false);
+        ApplyWindowBounds(bounds.X, bounds.Y, bounds.Width, bounds.Height, persist: false, updateConfig: !placementFellBack);
 
         ApplyDwmBorderStyle(RootElement.ActualTheme == ElementTheme.Dark);
         ApplyWindowCornerPreference();
         ApplyWidgetForegroundAppearance();
         Win32Helper.EnsureSystemDispatcherQueue();
-        Win32Helper.ApplyFullWindowFrame(HWnd);
+        Win32Helper.DisableWindowFrameShadow(HWnd);
         ApplyBackdropPreference();
         InitializeWidgetCollapse();
+        _wheelAndFocusGuard ??= WindowWheelAndFocusGuard.Attach(
+            this,
+            HWnd,
+            () => RootElement,
+            shouldSuppressActivateFocus: () =>
+                DesktopPinnedActivationPolicy.ShouldSuppressWheelAndFocusGuardActivateFocus(
+                    IsClosing,
+                    IsHideAnimationRunning,
+                    IsTrayHideInputSuppressed,
+                    IsDragging && HasMovedTitleBarDrag,
+                    WidgetLayerService.UsesDesktopPinnedMode(),
+                    isForegroundWindow: HWnd != IntPtr.Zero && Win32Helper.GetForegroundWindow() == HWnd,
+                    isWindowNoActivate: WidgetLayerService.IsWindowNoActivate(HWnd),
+                    activationInProgress: _desktopPinnedInputActivationInProgress));
         InitializeWidgetGrouping();
         WidgetShellControl.HostedContentChanged -= WidgetShellControl_HostedContentChanged;
         WidgetShellControl.HostedContentChanged += WidgetShellControl_HostedContentChanged;
 
-        RootElement.Loaded += (_, _) =>
+        RootElement.Loaded -= WidgetRootElement_Loaded;
+        RootElement.Loaded += WidgetRootElement_Loaded;
+        RootElement.ActualThemeChanged -= WidgetRootElement_ActualThemeChanged;
+        RootElement.ActualThemeChanged += WidgetRootElement_ActualThemeChanged;
+    }
+
+    private void WidgetRootElement_Loaded(object sender, RoutedEventArgs e)
+    {
+        AttachXamlRootScaleWatcher();
+        _ = TryRestoreBoundsForCurrentTopology(allowHidden: true, updateConfig: false);
+        OnRootElementLoaded();
+        SettleCompactBoundsAfterHostShown();
+        ApplyWidgetForegroundAppearance();
+        ApplyBackdropPreference();
+        Win32Helper.DisableWindowFrameShadow(HWnd);
+        if (SupportsBackdropRefresh)
         {
-            AttachXamlRootScaleWatcher();
-            OnRootElementLoaded();
-            SettleCompactBoundsAfterHostShown();
-            ApplyWidgetForegroundAppearance();
-            ApplyBackdropPreference();
-            Win32Helper.ApplyFullWindowFrame(HWnd);
-            if (SupportsBackdropRefresh)
-            {
-                QueueBackdropRefresh();
-            }
-        };
-        RootElement.ActualThemeChanged += (_, _) =>
-        {
-            ApplyWidgetForegroundAppearance();
-            ApplyBackdropPreference();
-            OnRootElementThemeChanged();
-        };
+            QueueBackdropRefresh();
+        }
+    }
+
+    private void WidgetRootElement_ActualThemeChanged(FrameworkElement sender, object args)
+    {
+        ApplyWidgetForegroundAppearance();
+        ApplyBackdropPreference();
+        OnRootElementThemeChanged();
     }
 
     private void InstallDesktopPinnedActivationGuard()
@@ -170,8 +221,14 @@ public abstract partial class WidgetWindowBase
             handledEventsToo: true);
         RootElement.GotFocus -= RootElement_GotFocusForDesktopPinnedLayer;
         RootElement.GotFocus += RootElement_GotFocusForDesktopPinnedLayer;
+        RootElement.LostFocus -= RootElement_LostFocusForDesktopPinnedLayer;
+        RootElement.LostFocus += RootElement_LostFocusForDesktopPinnedLayer;
+        Microsoft.UI.Xaml.Input.FocusManager.GotFocus -= FocusManager_GotFocusForDesktopPinnedLayer;
+        Microsoft.UI.Xaml.Input.FocusManager.GotFocus += FocusManager_GotFocusForDesktopPinnedLayer;
         Activated -= WidgetWindowBase_ActivatedForDesktopPinnedLayer;
         Activated += WidgetWindowBase_ActivatedForDesktopPinnedLayer;
+        Activated -= WidgetWindowBase_ActivatedForCompactFocusSync;
+        Activated += WidgetWindowBase_ActivatedForCompactFocusSync;
     }
 
     private void RemoveDesktopPinnedPointerRouting()
@@ -184,25 +241,34 @@ public abstract partial class WidgetWindowBase
             _desktopPinnedPointerPressedHandler = null;
         }
 
+        _hasDeferredDesktopPinnedRestoreForTextInput = false;
         RootElement.GotFocus -= RootElement_GotFocusForDesktopPinnedLayer;
+        RootElement.LostFocus -= RootElement_LostFocusForDesktopPinnedLayer;
+        Microsoft.UI.Xaml.Input.FocusManager.GotFocus -= FocusManager_GotFocusForDesktopPinnedLayer;
         Activated -= WidgetWindowBase_ActivatedForDesktopPinnedLayer;
+        Activated -= WidgetWindowBase_ActivatedForCompactFocusSync;
     }
 
     private void RootElement_PointerPressedForDesktopPinnedLayer(
         object sender,
         PointerRoutedEventArgs args)
     {
+        App.NotifyMemoryCleanupActivity();
         if (!WidgetLayerService.UsesDesktopPinnedMode())
         {
             return;
         }
+
+        DeskBox.Controls.WidgetContents.FileSurfaceContent
+            .DismissActiveStackPopoverFromDesktopPinnedClick(HWnd, args.OriginalSource);
+        WidgetEditorPopoverWindow.DismissActiveFromDesktopPinnedClick(HWnd, args.OriginalSource);
 
         bool isKeyboardInput = IsKeyboardInputTarget(args.OriginalSource);
         bool allowActivation;
         string reason;
         if (isKeyboardInput)
         {
-            WidgetLayerService.PrepareForDesktopPinnedKeyboardInput(HWnd);
+            _lastDesktopPinnedKeyboardRequestTick = Environment.TickCount64;
             allowActivation = true;
             reason = "routed-keyboard-input";
         }
@@ -219,11 +285,12 @@ public abstract partial class WidgetWindowBase
         {
             DeferDesktopPinnedActivation(reason);
         }
-        else if (WasRecentlyNativeSuppressed())
+        else if (WasRecentlyNativeSuppressed() ||
+                 (_desktopPinnedActivationQueued && _desktopPinnedQueuedIsKeyboard))
         {
-            // The WM_MOUSEACTIVATE subclass already scheduled the desktop
-            // bottom reassert for this exact click; the routed event is the
-            // same press, not a new one.
+            // Either WM_MOUSEACTIVATE already scheduled the desktop bottom
+            // reassert for this exact click, or a child control on the same
+            // press already queued an explicit keyboard activation.
         }
         else
         {
@@ -249,9 +316,20 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
+        _lastDesktopPinnedKeyboardRequestTick = Environment.TickCount64;
+        if (IsAlreadyDesktopPinnedKeyboardActive())
+        {
+            _hasDeferredDesktopPinnedRestoreForTextInput = true;
+            return;
+        }
+
         // Buttons that open an editor focus it programmatically after their
         // click event. That focus request is also an explicit text-entry action.
-        WidgetLayerService.PrepareForDesktopPinnedKeyboardInput(HWnd);
+        if (CallbackDepth.Depth == 0)
+        {
+            WidgetLayerService.PrepareForDesktopPinnedKeyboardInput(HWnd);
+        }
+
         DeferDesktopPinnedActivation("keyboard-focus");
     }
 
@@ -264,7 +342,10 @@ public abstract partial class WidgetWindowBase
                 RichEditBox or
                 PasswordBox or
                 AutoSuggestBox or
-                NumberBox)
+                NumberBox or
+                ComboBox or
+                CalendarDatePicker or
+                TimePicker)
             {
                 return true;
             }
@@ -275,6 +356,84 @@ public abstract partial class WidgetWindowBase
         return false;
     }
 
+    private bool IsAlreadyDesktopPinnedKeyboardActive() =>
+        HWnd != IntPtr.Zero &&
+        Win32Helper.GetForegroundWindow() == HWnd &&
+        TransientInputFocusGuard.IsFocusInsideContentIsland(HWnd) &&
+        (Win32Helper.GetWindowLong(HWnd, Win32Helper.GWL_EXSTYLE) & Win32Helper.WS_EX_NOACTIVATE) == 0;
+
+    protected virtual bool HasBlockingInlineOverlayOpen() => false;
+
+    internal bool IsHoldingDesktopPinnedInputOrPopupFocus() =>
+        _hasDeferredDesktopPinnedRestoreForTextInput &&
+        ShouldDeferDesktopPinnedRestoreForFocusedTextInput();
+
+    private bool ShouldDeferDesktopPinnedRestoreForFocusedTextInput()
+    {
+        if (HWnd == IntPtr.Zero || RootElement?.XamlRoot is not { } xamlRoot)
+        {
+            return false;
+        }
+
+        IntPtr fg = Win32Helper.GetForegroundWindow();
+        bool ownsOrSharesTransientForeground =
+            fg == HWnd ||
+            TransientInputFocusGuard.IsWindowsTextInputExperienceWindow(fg) ||
+            TransientInputFocusGuard.IsCurrentProcessPopupBridge(fg);
+        if (!ownsOrSharesTransientForeground)
+        {
+            return false;
+        }
+
+        if (TransientInputFocusGuard.HasOpenPopupsInXamlRoot(xamlRoot) ||
+            HasBlockingInlineOverlayOpen())
+        {
+            return true;
+        }
+
+        DependencyObject? focused;
+        try
+        {
+            focused = FocusManager.GetFocusedElement(xamlRoot) as DependencyObject;
+        }
+        catch
+        {
+            return false;
+        }
+
+        return focused is not null && IsKeyboardInputTarget(focused);
+    }
+
+    private void RootElement_LostFocusForDesktopPinnedLayer(
+        object sender,
+        RoutedEventArgs args)
+    {
+        if (!WidgetLayerService.UsesDesktopPinnedMode() ||
+            !_hasDeferredDesktopPinnedRestoreForTextInput)
+        {
+            return;
+        }
+
+        UiDispatch.PostAfterCallback(() =>
+        {
+            if (!_hasDeferredDesktopPinnedRestoreForTextInput ||
+                !Win32Helper.IsWindowInCurrentProcess(HWnd) ||
+                !WidgetLayerService.UsesDesktopPinnedMode() ||
+                (IsDragging && HasMovedTitleBarDrag))
+            {
+                return;
+            }
+
+            if (ShouldDeferDesktopPinnedRestoreForFocusedTextInput())
+            {
+                return;
+            }
+
+            _hasDeferredDesktopPinnedRestoreForTextInput = false;
+            RestoreDesktopPinnedBottomState("text-input-lost-focus");
+        });
+    }
+
     private void ActivateDesktopPinnedWindow(string reason)
     {
         if (_desktopPinnedInputActivationInProgress)
@@ -282,6 +441,17 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
+        bool isKeyboardReason =
+            _activeDesktopPinnedRequestIsKeyboard ||
+            IsDesktopPinnedKeyboardActivationReason(reason);
+        bool deferRestoreForTextInput =
+            _activeDesktopPinnedRequestExpectTextInput ||
+            IsDesktopPinnedKeyboardActivationReason(reason);
+        DesktopPinnedActivationIntent intent =
+            DesktopPinnedActivationPolicy.ResolveIntent(isKeyboardReason, deferRestoreForTextInput);
+        InteractionBreadcrumbRecorder.Record(
+            "dp-activate",
+            $"{reason}:kb={isKeyboardReason}:text={deferRestoreForTextInput}");
         _desktopPinnedInputActivationInProgress = true;
         try
         {
@@ -291,35 +461,77 @@ public abstract partial class WidgetWindowBase
                 // 454: after "show desktop" the shell owns the foreground, and
                 // activating this DefView-owned HWND promotes the whole owner
                 // band — the hand-off that can drag a minimized borderless
-                // fullscreen application back to the front. A pointer click
-                // does not need that promotion: the mouse message is already
-                // delivered (MA_NOACTIVATE semantics), and keyboard-oriented
-                // activations still take the full path below.
+                // fullscreen application back to the front. A passive pointer
+                // click does not need that promotion, whereas keyboard-command
+                // surfaces and text-input activations still take the full path.
                 bool pointerOriginOnDesktopForeground =
-                    string.Equals(reason, "routed-pointer", StringComparison.Ordinal) &&
-                    IsDesktopShellRootWindow(foreground);
+                    DesktopPinnedActivationPolicy.ShouldSkipActivationForDesktopForeground(
+                        intent,
+                        reason,
+                        IsDesktopShellRootWindow(foreground));
                 if (!pointerOriginOnDesktopForeground)
                 {
+                    if (isKeyboardReason)
+                    {
+                        WidgetLayerService.PrepareForDesktopPinnedKeyboardInput(HWnd);
+                        _ = Win32Helper.AllowSetForegroundWindow((uint)Environment.ProcessId);
+                    }
+
                     // Activation is retained for keyboard-oriented controls, but
                     // the HWND is returned to the desktop bottom before this input
                     // dispatch completes, so activation never creates a layer lease.
+                    WidgetLayerService.RecordWidgetMouseActivate();
                     base.Activate();
-                    _ = Win32Helper.SetForegroundWindow(HWnd);
+                    _ = DeskBox.Services.UIAccessRelayService.TryTransferForegroundIfHigherIntegrity(HWnd);
+                    bool fgSucceeded = Win32Helper.SetForegroundWindow(HWnd);
+                    if (isKeyboardReason)
+                    {
+                        TransientInputFocusGuard.SetActiveAndFocusIsland(HWnd);
+                        IntPtr fgAfter = Win32Helper.GetForegroundWindow();
+                        if (!fgSucceeded && fgAfter != HWnd)
+                        {
+                            InteractionBreadcrumbRecorder.Record(
+                                "dp-fg-fail",
+                                $"{reason}:before=0x{foreground.ToInt64():X}:after=0x{fgAfter.ToInt64():X}");
+                            App.Log(
+                                $"[ZOrder] {LogPrefix} SetForegroundWindow declined reason={reason} " +
+                                $"fgBefore=0x{foreground.ToInt64():X} fgAfter=0x{fgAfter.ToInt64():X} " +
+                                $"exStyle=0x{Win32Helper.GetWindowLong(HWnd, Win32Helper.GWL_EXSTYLE):X} " +
+                                $"packaged={AppDistributionService.Current.IsPackaged} hwnd=0x{HWnd.ToInt64():X}");
+                        }
+                    }
                 }
             }
+            else if (isKeyboardReason &&
+                     (deferRestoreForTextInput ||
+                      !TransientInputFocusGuard.IsFocusInsideContentIsland(HWnd) ||
+                      !WidgetLayerService.IsWindowNoActivate(HWnd)))
+            {
+                WidgetLayerService.PrepareForDesktopPinnedKeyboardInput(HWnd);
+                TransientInputFocusGuard.FocusContentIsland(HWnd);
+            }
+
+            if (deferRestoreForTextInput || ShouldDeferDesktopPinnedRestoreForFocusedTextInput())
+            {
+                _hasDeferredDesktopPinnedRestoreForTextInput = true;
+            }
+            else
+            {
+                _hasDeferredDesktopPinnedRestoreForTextInput = false;
+                RestoreDesktopPinnedBottomState(reason);
+            }
+
+            // The deliberate activation promoted the whole DefView owner band;
+            // drop the siblings back under covering applications in this same
+            // cycle so only the interacting window stays up (#574).
+            App.Current.WidgetManager?.RebedPinnedSiblingsAfterActivation(
+                HWnd,
+                $"{reason}-siblings");
         }
         finally
         {
             _desktopPinnedInputActivationInProgress = false;
         }
-
-        RestoreDesktopPinnedBottomState(reason);
-        // The deliberate activation promoted the whole DefView owner band;
-        // drop the siblings back under covering applications in this same
-        // cycle so only the interacting window stays up (#574).
-        App.Current.WidgetManager?.RebedPinnedSiblingsAfterActivation(
-            HWnd,
-            $"{reason}-siblings");
     }
 
     private static bool IsDesktopShellRootWindow(IntPtr windowHandle)
@@ -329,23 +541,9 @@ public abstract partial class WidgetWindowBase
             return false;
         }
 
-        IntPtr current = windowHandle;
-        while (current != IntPtr.Zero)
-        {
-            var className = new System.Text.StringBuilder(256);
-            int length = Win32Helper.GetClassName(current, className, className.Capacity);
-            if (length > 0 &&
-                (string.Equals(className.ToString(), "Progman", StringComparison.Ordinal) ||
-                 string.Equals(className.ToString(), "WorkerW", StringComparison.Ordinal) ||
-                 string.Equals(className.ToString(), "SHELLDLL_DefView", StringComparison.Ordinal)))
-            {
-                return true;
-            }
-
-            current = Win32Helper.GetParent(current);
-        }
-
-        return false;
+        return DesktopBlankHitTest.IsVerifiedDesktopShellWindow(
+            windowHandle,
+            allowDefView: true);
     }
 
     private void WidgetWindowBase_ActivatedForDesktopPinnedLayer(
@@ -380,7 +578,20 @@ public abstract partial class WidgetWindowBase
                 return;
             }
 
-            RestoreDesktopPinnedBottomState($"window-{state}");
+            bool isActivating = state is WindowActivationState.CodeActivated or WindowActivationState.PointerActivated;
+            if (ShouldDeferDesktopPinnedRestoreOnActivation(
+                    isActivating,
+                    _hasDeferredDesktopPinnedRestoreForTextInput,
+                    Environment.TickCount64 - _lastDesktopPinnedKeyboardRequestTick,
+                    ShouldDeferDesktopPinnedRestoreForFocusedTextInput()))
+            {
+                _hasDeferredDesktopPinnedRestoreForTextInput = true;
+            }
+            else
+            {
+                _hasDeferredDesktopPinnedRestoreForTextInput = false;
+                RestoreDesktopPinnedBottomState($"window-{state}");
+            }
             // A native activation also promoted the whole owner band; re-bed
             // the siblings in this same landing turn so the group never
             // lingers above covering applications (#574).
@@ -404,9 +615,54 @@ public abstract partial class WidgetWindowBase
     /// </summary>
     private void DeferDesktopPinnedActivation(string reason)
     {
+        bool isKeyboard =
+            _pendingExplicitKeyboardInput ||
+            IsDesktopPinnedKeyboardActivationReason(reason);
+        bool expectTextInput =
+            _pendingExplicitExpectTextInput ||
+            IsDesktopPinnedKeyboardActivationReason(reason);
+        _pendingExplicitKeyboardInput = false;
+        _pendingExplicitExpectTextInput = false;
+
+        if (isKeyboard)
+        {
+            _desktopPinnedActivationSequence++;
+            _lastDesktopPinnedKeyboardRequestTick = Environment.TickCount64;
+        }
+
         IntPtr foregroundAtEnqueue = Win32Helper.GetForegroundWindow();
+        if (_desktopPinnedActivationQueued)
+        {
+            if (isKeyboard || !_desktopPinnedQueuedIsKeyboard)
+            {
+                _desktopPinnedQueuedReason = reason;
+                _desktopPinnedQueuedForegroundAtEnqueue = foregroundAtEnqueue;
+            }
+
+            _desktopPinnedQueuedIsKeyboard |= isKeyboard;
+            _desktopPinnedQueuedExpectTextInput |= expectTextInput;
+            return;
+        }
+
+        _desktopPinnedActivationQueued = true;
+        _desktopPinnedQueuedReason = reason;
+        _desktopPinnedQueuedIsKeyboard = isKeyboard;
+        _desktopPinnedQueuedExpectTextInput = expectTextInput;
+        _desktopPinnedQueuedForegroundAtEnqueue = foregroundAtEnqueue;
+
         UiDispatch.PostAfterCallback(() =>
         {
+            string queuedReason = _desktopPinnedQueuedReason;
+            bool queuedIsKeyboard = _desktopPinnedQueuedIsKeyboard;
+            bool queuedExpectTextInput = _desktopPinnedQueuedExpectTextInput;
+            IntPtr queuedForegroundAtEnqueue = _desktopPinnedQueuedForegroundAtEnqueue;
+
+            _desktopPinnedActivationQueued = false;
+            _desktopPinnedQueuedReason = string.Empty;
+            _desktopPinnedQueuedIsKeyboard = false;
+            _desktopPinnedQueuedExpectTextInput = false;
+            _desktopPinnedQueuedForegroundAtEnqueue = IntPtr.Zero;
+
             if (!Win32Helper.IsWindowInCurrentProcess(HWnd) ||
                 (IsDragging && HasMovedTitleBarDrag))
             {
@@ -414,16 +670,43 @@ public abstract partial class WidgetWindowBase
             }
 
             IntPtr foregroundNow = Win32Helper.GetForegroundWindow();
-            if (foregroundNow != HWnd && foregroundNow != foregroundAtEnqueue)
+            DesktopPinnedActivationIntent intent = DesktopPinnedActivationPolicy.ResolveIntent(
+                queuedIsKeyboard,
+                queuedExpectTextInput);
+            if (foregroundNow != HWnd &&
+                foregroundNow != queuedForegroundAtEnqueue &&
+                !DesktopPinnedActivationPolicy.ShouldProceedWhenForegroundChangedBeforeLanding(
+                    intent,
+                    foregroundNowIsTarget: false,
+                    foregroundNowIsDeskBoxOtherTopLevel: IsOtherDeskBoxTopLevelWindow(HWnd, foregroundNow),
+                    foregroundNowIsDesktopShellOrNone: foregroundNow == IntPtr.Zero || IsDesktopShellRootWindow(foregroundNow),
+                    transientMenuOrImeHandoffAllowed: CanProceedAfterTransientMenuForegroundChange(
+                        HWnd,
+                        queuedReason,
+                        queuedIsKeyboard,
+                        queuedForegroundAtEnqueue,
+                        foregroundNow)))
             {
+                InteractionBreadcrumbRecorder.Record("dp-drop-fg-moved", queuedReason);
                 App.LogVerbose(
                     $"[ZOrder] {LogPrefix} deferred activation dropped " +
-                    $"reason={reason} foreground moved on " +
+                    $"reason={queuedReason} foreground moved on " +
                     $"hwnd=0x{HWnd.ToInt64():X}");
                 return;
             }
 
-            ActivateDesktopPinnedWindow(reason);
+            reason = queuedReason;
+            _activeDesktopPinnedRequestIsKeyboard = queuedIsKeyboard;
+            _activeDesktopPinnedRequestExpectTextInput = queuedExpectTextInput;
+            try
+            {
+                ActivateDesktopPinnedWindow(reason);
+            }
+            finally
+            {
+                _activeDesktopPinnedRequestIsKeyboard = false;
+                _activeDesktopPinnedRequestExpectTextInput = false;
+            }
         });
     }
 
@@ -455,7 +738,18 @@ public abstract partial class WidgetWindowBase
         {
             // The expanded capsule owns the top of the desktop band until its
             // collapse re-beds the window; a bottom reassert here would bury
-            // it beneath sibling widgets mid-use.
+            // it beneath sibling widgets mid-use. In DesktopPinned mode,
+            // re-apply WS_EX_NOACTIVATE while keeping acquired keyboard focus
+            // and re-anchor below any covering foreign window if needed.
+            if (WidgetLayerService.UsesDesktopPinnedMode())
+            {
+                WidgetLayerService.ApplyDesktopPinnedRestingActivationStyle(HWnd);
+                if (WidgetLayerService.FindForeignWindowBelow(HWnd) != IntPtr.Zero)
+                {
+                    _ = WidgetLayerService.TryBringAbovePeerWidgetsAtDesktopLayer(HWnd);
+                }
+            }
+
             return;
         }
 
@@ -483,16 +777,15 @@ public abstract partial class WidgetWindowBase
         KeepRaisedUntilDeactivate = false;
         RestoreDesktopLayerWhenIdle = false;
         TopMostSafetyTimer?.Stop();
-        // HWND_BOTTOM also places this widget below every sibling, which
-        // breaks the shadow-safe peer order. Queue a normalization so the
-        // repair cannot leave the group misordered until an unrelated
-        // trigger happens to fix it.
-        App.Current.WidgetManager?.QueueIdleWidgetZOrderNormalization(
-            $"{LogPrefix}-pinned-bottom-reasserted");
+        InteractionBreadcrumbRecorder.Record("dp-restore", reason);
         App.LogVerbose(
             $"[ZOrder] {LogPrefix} fixed-layer bottom reasserted reason={reason} " +
             $"hwnd=0x{HWnd.ToInt64():X}");
     }
+
+    private const uint WmSysCommand = 0x0112;
+    private const long ScMinimizeMask = 0xFFF0;
+    private const long ScMinimize = 0xF020;
 
     private IntPtr DesktopPinnedActivationSubclassProc(
         IntPtr hWnd,
@@ -502,6 +795,29 @@ public abstract partial class WidgetWindowBase
         UIntPtr subclassId,
         UIntPtr referenceData)
     {
+        WidgetManager? manager = message is WmSysCommand or Win32Helper.WM_WINDOWPOSCHANGING
+            ? App.Current?.WidgetManager : null;
+        if (message == WmSysCommand &&
+            (unchecked((long)wParam.ToUInt64()) & ScMinimizeMask) == ScMinimize &&
+            RelativeLayerRestorePolicy.ShouldSuppressSystemMinimize(
+                SettingsService.Settings.WidgetShell.KeepWidgetsVisibleOnShowDesktop,
+                WidgetLayerService.UsesQuickRevealMode()))
+        {
+            manager?.QueueShowDesktopLayerObservation();
+            if (WidgetLayerService.IsDesktopHostTopMost(hWnd))
+            {
+                _ = WidgetLayerService.TryReattachForShowDesktop(hWnd);
+            }
+
+            return IntPtr.Zero;
+        }
+
+        if (message == Win32Helper.WM_MOUSEACTIVATE &&
+            (IsTrayHideInputSuppressed || IsHideAnimationRunning))
+        {
+            return new IntPtr(Win32Helper.MA_NOACTIVATEANDEAT);
+        }
+
         if (message == Win32Helper.WM_MOUSEACTIVATE &&
             WidgetLayerService.ShouldSuppressPointerActivation(hWnd))
         {
@@ -514,27 +830,123 @@ public abstract partial class WidgetWindowBase
             // HWND_BOTTOM) is window work and runs one dispatcher turn later,
             // off the win32k callback frame (drag-freeze family).
             _desktopPinnedNativeSuppressionTimestamp = DateTime.UtcNow.Ticks;
+            long suppressSeq = _desktopPinnedActivationSequence;
             UiDispatch.PostAfterCallback(() =>
             {
-                if (Win32Helper.IsWindowInCurrentProcess(hWnd) &&
-                    !(IsDragging && HasMovedTitleBarDrag))
+                NativeTrayIconHost.DismissActiveMenuIfOpen();
+                TrayContextMenuWindow.DismissActiveIfOpen();
+                if (DesktopPinnedActivationPolicy.ShouldRunDeferredNativeSuppressionRestore(
+                        windowAlive: Win32Helper.IsWindowInCurrentProcess(hWnd),
+                        isMovedTitleBarDrag: IsDragging && HasMovedTitleBarDrag,
+                        activationQueued: _desktopPinnedActivationQueued,
+                        activationInProgress: _desktopPinnedInputActivationInProgress,
+                        sequenceAtSuppress: suppressSeq,
+                        currentSequence: _desktopPinnedActivationSequence,
+                        elapsedSinceKeyboardRequestMs: Environment.TickCount64 - _lastDesktopPinnedKeyboardRequestTick,
+                        shouldDeferRestoreForFocusedTextInput: ShouldDeferDesktopPinnedRestoreForFocusedTextInput()))
                 {
+                    _hasDeferredDesktopPinnedRestoreForTextInput = false;
                     RestoreDesktopPinnedBottomState("native-pointer-suppressed");
                 }
             });
             return new IntPtr(Win32Helper.MA_NOACTIVATE);
         }
 
-        if (message == Win32Helper.WM_MOUSEACTIVATE &&
-            WidgetLayerService.ShouldPreserveQuickRevealActivatingClick())
+        if (message == Win32Helper.WM_MOUSEACTIVATE)
         {
-            // Quick Reveal activates only the highest widget. Explicitly keep
-            // the activating mouse message for every other revealed HWND so a
-            // stack, button, or item responds to the first click.
-            return new IntPtr(Win32Helper.MA_ACTIVATE);
+            _lastDirectMouseActivateTick = Environment.TickCount64;
+            WidgetLayerService.RecordWidgetMouseActivate();
+            if (WidgetLayerService.ShouldPreserveQuickRevealActivatingClick())
+            {
+                // Quick Reveal activates only the highest widget. Explicitly keep
+                // the activating mouse message for every other revealed HWND so a
+                // stack, button, or item responds to the first click.
+                return new IntPtr(Win32Helper.MA_ACTIVATE);
+            }
         }
 
-        return Win32Helper.DefSubclassProc(hWnd, message, wParam, lParam);
+        if (message == Win32Helper.WM_WINDOWPOSCHANGING &&
+            Win32Helper.TryReadWindowPos(lParam, out Win32Helper.WINDOWPOS windowPos))
+        {
+            bool keepVisibleOnShowDesktop = SettingsService.Settings.WidgetShell.KeepWidgetsVisibleOnShowDesktop;
+            bool isQuickRevealMode = WidgetLayerService.UsesQuickRevealMode();
+            bool shellMayChangeLayer = keepVisibleOnShowDesktop && !isQuickRevealMode;
+            if (shellMayChangeLayer && !Win32Helper.IsAuthorizedZOrderChangeInProgress &&
+                ((windowPos.flags & Win32Helper.SWP_NOZORDER) == 0 ||
+                 (windowPos.flags & (Win32Helper.SWP_SHOWWINDOW | Win32Helper.SWP_HIDEWINDOW)) != 0))
+            {
+                manager?.QueueShowDesktopLayerObservation();
+            }
+
+            if (shellMayChangeLayer && !IsBoundsTransitionActive)
+            {
+                bool isOwnedByDesktopShell = WidgetLayerService.IsWindowOwnedByDesktopIconLayer(hWnd);
+                if (!isOwnedByDesktopShell &&
+                    RelativeLayerRestorePolicy.ShouldReattachDetachedWidgetForShowDesktop(
+                        keepVisibleOnShowDesktop,
+                        isQuickRevealMode,
+                        WidgetLayerService.IsDesktopHostTopMost(hWnd),
+                        isOwnedByDesktopShell))
+                {
+                    _ = WidgetLayerService.TryReattachForShowDesktop(hWnd);
+                }
+            }
+
+            if (WidgetLayerService.ShouldSuppressUnsolicitedZOrderChange(
+                    hWnd,
+                    windowPos.hwndInsertAfter,
+                    windowPos.flags,
+                    IsAtDesktopLayer,
+                    _expandedWidgetLayerLeaseGeneration != 0,
+                    IsDragging || IsResizing || IsBoundsTransitionActive,
+                    App.Current?.WidgetManager?.WidgetsRaisedFromTray == true,
+                    _lastDirectMouseActivateTick,
+                    out bool mayBeDynamicDesktopClick))
+            {
+                Win32Helper.SuppressWindowPosZOrder(lParam, windowPos);
+                if (mayBeDynamicDesktopClick && Win32Helper.GetCursorPos(out Win32Helper.POINT clickPt))
+                {
+                    manager?.NotifyPotentialDynamicDesktopClick(clickPt);
+                }
+            }
+            else if ((windowPos.flags & Win32Helper.SWP_NOZORDER) == 0 &&
+                     (IsAtDesktopLayer || WidgetLayerService.WasLiftedForShowDesktop(hWnd)) &&
+                     !WidgetLayerService.UsesDesktopPinnedMode() &&
+                     !WidgetLayerService.UsesQuickRevealMode() &&
+                     Win32Helper.IsWindowTopMost(hWnd) &&
+                     WidgetLayerService.TryArmShowDesktopDemoteRebed(hWnd))
+            {
+                // 2nd Win+D demotes the desktop host out of topmost (hwndInsertAfter
+                // for owned widgets #2..N is a concrete predecessor HWND rather than
+                // HWND_NOTOPMOST); re-bed resting Dynamic widgets once demotion settles.
+                // A raised widget only lifted for Show Desktop gives topmost back and
+                // keeps its band until its own restore runs.
+                UiDispatch.PostAfterCallback(() =>
+                {
+                    WidgetLayerService.ClearShowDesktopDemoteRebed(hWnd);
+                    bool liftedForShowDesktop = WidgetLayerService.WasLiftedForShowDesktop(hWnd);
+                    bool atDesktopLayer = IsAtDesktopLayer;
+                    if (Win32Helper.IsWindowInCurrentProcess(hWnd) &&
+                        (atDesktopLayer || liftedForShowDesktop) &&
+                        !WidgetLayerService.UsesDesktopPinnedMode() &&
+                        !WidgetLayerService.UsesQuickRevealMode() &&
+                        !WidgetLayerService.IsDesktopHostTopMost(hWnd))
+                    {
+                        if (liftedForShowDesktop)
+                        {
+                            WidgetLayerService.ClearShowDesktopLift(hWnd);
+                        }
+
+                        if (atDesktopLayer && !Win32Helper.IsWindowTopMost(hWnd))
+                        {
+                            _ = WidgetLayerService.MoveToDesktopBottom(hWnd, showWindow: false);
+                        }
+                    }
+                });
+            }
+        }
+
+        return Win32Helper.DefSubclassProc(hWnd, CreateObservedCompactSubclassMessage(hWnd, message), wParam, lParam);
     }
 
     // ── Bounds management ──────────────────────────────────────
@@ -609,11 +1021,12 @@ public abstract partial class WidgetWindowBase
 
         if (!IsDragging &&
             !IsCompactBoundsStateActive &&
-            !UsesCompactExpansionGeometry())
+            !IsCompactTransitionActive)
         {
             SizeInt32 minSize = IsResizing && _interactiveResizeMinimumSize.Width > 0
                 ? _interactiveResizeMinimumSize
                 : GetPhysicalMinimumWindowSize(x, y, width, height);
+            minSize = ApplyExpandedCapsuleFloor(minSize);
             width = Math.Max(minSize.Width, width);
             height = Math.Max(minSize.Height, height);
         }
@@ -622,11 +1035,28 @@ public abstract partial class WidgetWindowBase
         try
         {
             var bounds = new RectInt32(x, y, width, height);
+            bool pureDragTranslationOnWin11 =
+                IsDragging &&
+                !IsResizing &&
+                WindowsCompatibilityService.IsWindows11OrLater &&
+                Win32Helper.GetWindowRect(HWnd, out Win32Helper.RECT currentRect) &&
+                currentRect.Right - currentRect.Left == bounds.Width &&
+                currentRect.Bottom - currentRect.Top == bounds.Height &&
+                Math.Abs(
+                    Win32Helper.GetDpiScaleForWindow(HWnd, Content?.XamlRoot) -
+                    Win32Helper.GetDpiScaleForPoint(
+                        bounds.X + (bounds.Width / 2),
+                        bounds.Y + (bounds.Height / 2))) < 0.01;
             if (IsCompactBoundsStateActive ||
-                !WindowsCompatibilityService.IsWindows11OrLater)
+                !WindowsCompatibilityService.IsWindows11OrLater ||
+                pureDragTranslationOnWin11)
             {
                 uint flags = Win32Helper.SWP_NOZORDER | Win32Helper.SWP_NOACTIVATE;
-                if (IsResizing && !WindowsCompatibilityService.IsWindows11OrLater)
+                if (pureDragTranslationOnWin11)
+                {
+                    flags |= Win32Helper.SWP_NOSIZE;
+                }
+                else if (IsResizing && !WindowsCompatibilityService.IsWindows11OrLater)
                 {
                     flags |= Win32Helper.SWP_NOCOPYBITS | Win32Helper.SWP_DEFERERASE;
                 }
@@ -677,7 +1107,7 @@ public abstract partial class WidgetWindowBase
         Config.Y = y;
     }
 
-    protected SizeInt32 GetPhysicalMinimumWindowSize(int x, int y, int width, int height)
+    protected virtual SizeInt32 GetPhysicalMinimumWindowSize(int x, int y, int width, int height)
     {
         return WidgetPositioningService.GetPhysicalMinimumSizeForBounds(
             new RectInt32(x, y, Math.Max(1, width), Math.Max(1, height)));
@@ -726,7 +1156,34 @@ public abstract partial class WidgetWindowBase
     /// state captures the main anchor; compact state keeps the capsule
     /// capture and only commits home/entry.
     /// </summary>
-    protected void CommitUserPlacementFromWindow(WidgetPlacementSource source)
+    protected void CommitUserPlacementFromWindow(WidgetPlacementSource source) =>
+        CommitPlacementToManager(GetActualWindowBounds(), source, forceExpanded: false);
+
+    protected void TryCommitManualExpandPlacement(
+        bool collapsed,
+        bool persistManualState,
+        bool restoresPersistedExpandedPlacement,
+        RectInt32 expandedHostBounds)
+    {
+        if (!WidgetCompactTransitionPolicy.ShouldCommitExpandedPlacementOnManualExpand(
+                collapsed,
+                persistManualState,
+                restoresPersistedExpandedPlacement,
+                Config.CompactPlacement is not null,
+                EffectiveCollapseBehavior,
+                SettingsService.Settings.WidgetShell.WidgetCapsuleArrangementMode,
+                _compactArrangementSizeOverride is not null))
+        {
+            return;
+        }
+
+        CommitPlacementToManager(expandedHostBounds, WidgetPlacementSource.Drag, forceExpanded: true);
+    }
+
+    private void CommitPlacementToManager(
+        RectInt32 actual,
+        WidgetPlacementSource source,
+        bool forceExpanded)
     {
         WidgetManager? manager = App.Current?.WidgetManager;
         if (manager is null)
@@ -734,8 +1191,7 @@ public abstract partial class WidgetWindowBase
             return;
         }
 
-        RectInt32 actual = GetActualWindowBounds();
-        if (IsCompactBoundsStateActive)
+        if (!forceExpanded && IsCompactBoundsStateActive)
         {
             CaptureCompactPlacement(actual, persist: false);
             manager.CommitUserPlacement(Config, actual, actual, source, captureIntent: false);
@@ -833,7 +1289,10 @@ public abstract partial class WidgetWindowBase
     {
         if (args.DidVisibilityChange)
         {
-            NotifyCompactHostVisibilityChanged(sender.IsVisible);
+            if (!SuppressAppWindowCompactVisibilityNotification)
+            {
+                NotifyCompactHostVisibilityChanged(sender.IsVisible);
+            }
             App.Current?.WidgetManager?
                 .ReconcileBackgroundMemoryCleanupForWidgetVisibility(
                     sender.IsVisible
@@ -845,7 +1304,10 @@ public abstract partial class WidgetWindowBase
         // Panorama backgrounds sample the slice under the window, so they
         // must follow drags and resizes in real time — this runs before the
         // drag/resize config guards below on purpose.
-        if (args.DidPositionChange || args.DidSizeChange)
+        if ((args.DidPositionChange || args.DidSizeChange) &&
+            !_isCollapseAnimationRendering &&
+            !TrayAnimation.IsPositionTransitionActive &&
+            !IsHideAnimationRunning)
         {
             UpdateCustomPanoramaViewport();
         }
@@ -871,16 +1333,30 @@ public abstract partial class WidgetWindowBase
 
     protected void ApplyWindowCornerPreference()
     {
-        string effectivePreference = WindowsCompatibilityService.ResolveEffectiveWidgetCornerPreference(
-            SettingsService.Settings.WidgetCornerPreference);
-        int cornerPreference = effectivePreference switch
+        if (HWnd == IntPtr.Zero)
         {
-            SettingsService.WidgetCornerPreferenceSquare => Win32Helper.DWMWCP_DONOTROUND,
-            SettingsService.WidgetCornerPreferenceSmall => Win32Helper.DWMWCP_ROUNDSMALL,
-            _ => Win32Helper.DWMWCP_ROUND
-        };
+            return;
+        }
 
-        Win32Helper.TrySetDwmWindowAttribute(HWnd, Win32Helper.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPreference);
+        // Keep the effective corner policy resolved here for parity contracts;
+        // visual rounding is rendered by XAML/SystemBackdropElement so the outer
+        // HWND always disables DWM rounding and DWM frame shadow.
+        _ = WindowsCompatibilityService.ResolveEffectiveWidgetCornerPreference(
+            SettingsService.Settings.WidgetCornerPreference);
+        int cornerPreference = Win32Helper.DWMWCP_DONOTROUND;
+
+        Win32Helper.DisableWindowFrameShadow(HWnd);
+        if (_lastCornerPreferenceHwnd == HWnd &&
+            _lastAppliedWindowCornerPreference == cornerPreference)
+        {
+            return;
+        }
+
+        if (Win32Helper.TrySetDwmWindowAttribute(HWnd, Win32Helper.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPreference) == 0)
+        {
+            _lastCornerPreferenceHwnd = HWnd;
+            _lastAppliedWindowCornerPreference = cornerPreference;
+        }
     }
 
     protected void ApplyDwmBorderStyle(bool isDark)
@@ -911,6 +1387,344 @@ public abstract partial class WidgetWindowBase
                 WindowsCompatibilityService.ResolveEffectiveWidgetCornerPreference(
                     SettingsService.Settings.WidgetCornerPreference))
             : GetCornerRadiusFromPreference();
+    }
+
+    private long _lastDesktopPinnedKeyboardRequestTick = -10_000;
+
+    internal static void TryActivateOwnerForKeyboardInput(
+        DependencyObject? element,
+        string reason = "explicit-keyboard-input",
+        bool expectTextInput = true)
+    {
+        if (element is FrameworkElement fe)
+        {
+            IntPtr ownerHwnd = WidgetEditorPopoverWindow.ResolveOwnerWindowHandle(fe);
+            if (ownerHwnd != IntPtr.Zero &&
+                App.Current?.WidgetManager?.FindWidgetWindowByHandle(ownerHwnd) is WidgetWindowBase widgetWindow)
+            {
+                widgetWindow.ActivateForKeyboardInput(reason, expectTextInput);
+            }
+        }
+    }
+
+    internal static void TryRequestOwnerDesktopPinnedRestoreIfIdle(
+        DependencyObject? element,
+        string reason)
+    {
+        if (element is FrameworkElement fe)
+        {
+            IntPtr ownerHwnd = WidgetEditorPopoverWindow.ResolveOwnerWindowHandle(fe);
+            if (ownerHwnd != IntPtr.Zero &&
+                App.Current?.WidgetManager?.FindWidgetWindowByHandle(ownerHwnd) is WidgetWindowBase widgetWindow)
+            {
+                widgetWindow.RequestDesktopPinnedRestoreIfIdle(reason);
+            }
+        }
+    }
+
+    internal void RequestDesktopPinnedRestoreIfIdle(string reason)
+    {
+        if (!WidgetLayerService.UsesDesktopPinnedMode() ||
+            !_hasDeferredDesktopPinnedRestoreForTextInput)
+        {
+            return;
+        }
+
+        UiDispatch.PostAfterCallback(() =>
+        {
+            if (!_hasDeferredDesktopPinnedRestoreForTextInput ||
+                !Win32Helper.IsWindowInCurrentProcess(HWnd) ||
+                !WidgetLayerService.UsesDesktopPinnedMode() ||
+                (IsDragging && HasMovedTitleBarDrag))
+            {
+                return;
+            }
+
+            if (ShouldDeferDesktopPinnedRestoreForFocusedTextInput())
+            {
+                return;
+            }
+
+            _hasDeferredDesktopPinnedRestoreForTextInput = false;
+            RestoreDesktopPinnedBottomState(reason);
+        });
+    }
+
+    internal static bool IsOwnerWindowKeyboardFocused(DependencyObject? element)
+    {
+        if (element is not FrameworkElement fe)
+        {
+            return true;
+        }
+
+        IntPtr ownerHwnd = WidgetEditorPopoverWindow.ResolveOwnerWindowHandle(fe);
+        if (ownerHwnd == IntPtr.Zero || !Win32Helper.IsWindow(ownerHwnd))
+        {
+            return true;
+        }
+
+        IntPtr foreground = Win32Helper.GetForegroundWindow();
+        if (foreground == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        if (foreground == ownerHwnd ||
+            TransientInputFocusGuard.IsCurrentProcessPopupBridge(foreground) ||
+            TransientInputFocusGuard.IsWindowsTextInputExperienceWindow(foreground))
+        {
+            return true;
+        }
+
+        return WidgetLayerService.IsWindowOrOwnedByWidget(foreground, ownerHwnd);
+    }
+
+    internal void ActivateForKeyboardInput(
+        string reason = "explicit-keyboard-input",
+        bool expectTextInput = true)
+    {
+        if (HWnd == IntPtr.Zero || !Win32Helper.IsWindow(HWnd))
+        {
+            return;
+        }
+
+        _lastDesktopPinnedKeyboardRequestTick = Environment.TickCount64;
+        _ = Win32Helper.AllowSetForegroundWindow((uint)Environment.ProcessId);
+        if (WidgetLayerService.UsesDesktopPinnedMode())
+        {
+            _desktopPinnedActivationSequence++;
+            InteractionBreadcrumbRecorder.Record("dp-kb-req", $"{reason}:text={expectTextInput}");
+            _pendingExplicitKeyboardInput = true;
+            _pendingExplicitExpectTextInput = expectTextInput;
+            DeferDesktopPinnedActivation(reason);
+            return;
+        }
+
+        if (!IsAtDesktopLayer &&
+            Win32Helper.GetForegroundWindow() == HWnd &&
+            TransientInputFocusGuard.IsFocusInsideContentIsland(HWnd))
+        {
+            return;
+        }
+
+        InteractionBreadcrumbRecorder.Record("dyn-kb-req", $"{reason}:text={expectTextInput}");
+        DeferDynamicKeyboardActivation(reason);
+    }
+
+    private void DeferDynamicKeyboardActivation(string reason)
+    {
+        IntPtr foregroundAtEnqueue = Win32Helper.GetForegroundWindow();
+        if (_dynamicKeyboardActivationQueued)
+        {
+            _dynamicKeyboardQueuedReason = reason;
+            _dynamicKeyboardQueuedForegroundAtEnqueue = foregroundAtEnqueue;
+            return;
+        }
+
+        _dynamicKeyboardActivationQueued = true;
+        _dynamicKeyboardQueuedReason = reason;
+        _dynamicKeyboardQueuedForegroundAtEnqueue = foregroundAtEnqueue;
+
+        UiDispatch.PostAfterCallback(() =>
+        {
+            string queuedReason = _dynamicKeyboardQueuedReason;
+            IntPtr queuedForegroundAtEnqueue = _dynamicKeyboardQueuedForegroundAtEnqueue;
+            _dynamicKeyboardActivationQueued = false;
+            _dynamicKeyboardQueuedReason = string.Empty;
+            _dynamicKeyboardQueuedForegroundAtEnqueue = IntPtr.Zero;
+
+            if (!Win32Helper.IsWindowInCurrentProcess(HWnd) ||
+                WidgetLayerService.UsesDesktopPinnedMode() ||
+                (IsDragging && HasMovedTitleBarDrag))
+            {
+                return;
+            }
+
+            IntPtr foregroundNow = Win32Helper.GetForegroundWindow();
+            if (foregroundNow != HWnd &&
+                foregroundNow != queuedForegroundAtEnqueue &&
+                !DesktopPinnedActivationPolicy.ShouldProceedWhenForegroundChangedBeforeLanding(
+                    DesktopPinnedActivationPolicy.ResolveIntent(isKeyboardInput: true, expectTextInput: true),
+                    foregroundNowIsTarget: false,
+                    foregroundNowIsDeskBoxOtherTopLevel: IsOtherDeskBoxTopLevelWindow(HWnd, foregroundNow),
+                    foregroundNowIsDesktopShellOrNone: foregroundNow == IntPtr.Zero || IsDesktopShellRootWindow(foregroundNow),
+                    transientMenuOrImeHandoffAllowed: CanProceedAfterTransientMenuForegroundChange(
+                        HWnd,
+                        queuedReason,
+                        isKeyboardInput: true,
+                        queuedForegroundAtEnqueue,
+                        foregroundNow)))
+            {
+                return;
+            }
+
+            // Detach from explorer's SHELLDLL_DefView owner before running foreground/focus
+            // activation so we never synchronously pump activation across a shared win32k input queue (#1253).
+            if (IsAtDesktopLayer && !WidgetLayerService.UsesQuickRevealMode())
+            {
+                WidgetLayerService.DetachSingleDynamicWidgetForInteraction(HWnd);
+                IsAtDesktopLayer = false;
+            }
+
+            TransientInputFocusGuard.ActivateWindowAndFocusIsland(this, HWnd, clearNoActivate: false);
+        });
+    }
+
+    private void FocusManager_GotFocusForDesktopPinnedLayer(
+        object? sender,
+        Microsoft.UI.Xaml.Input.FocusManagerGotFocusEventArgs args)
+    {
+        if (!WidgetLayerService.UsesDesktopPinnedMode() ||
+            _desktopPinnedInputActivationInProgress ||
+            args.NewFocusedElement is not UIElement focusedElement ||
+            focusedElement.XamlRoot is null ||
+            RootElement.XamlRoot is null ||
+            focusedElement.XamlRoot != RootElement.XamlRoot ||
+            !IsKeyboardInputTarget(focusedElement))
+        {
+            return;
+        }
+
+        _lastDesktopPinnedKeyboardRequestTick = Environment.TickCount64;
+        if (!IsVisualDescendantOf(focusedElement, RootElement))
+        {
+            // Unconstrained Flyout/Popup controls live in a separate PopupWindowSiteBridge
+            // HWND while sharing RootElement.XamlRoot. Claim that popup bridge instead of
+            // pulling foreground back to HWnd (which would light-dismiss the flyout).
+            _hasDeferredDesktopPinnedRestoreForTextInput = true;
+            UiDispatch.PostAfterCallback(() =>
+            {
+                if (Win32Helper.IsWindowInCurrentProcess(HWnd))
+                {
+                    _ = FlyoutTextInputActivation.ActivateVisibleBridges(
+                        "DesktopPinnedPopupFocus",
+                        focusedElement);
+                }
+            });
+            return;
+        }
+
+        if (IsAlreadyDesktopPinnedKeyboardActive())
+        {
+            _hasDeferredDesktopPinnedRestoreForTextInput = true;
+            return;
+        }
+
+        DeferDesktopPinnedActivation("popup-keyboard-focus");
+    }
+
+    private static bool IsVisualDescendantOf(DependencyObject? element, DependencyObject? ancestor) =>
+        TransientInputFocusGuard.IsVisualDescendantOf(element, ancestor);
+
+    private static bool IsOtherDeskBoxTopLevelWindow(IntPtr targetWidgetHwnd, IntPtr candidateHwnd) =>
+        candidateHwnd != IntPtr.Zero &&
+        candidateHwnd != targetWidgetHwnd &&
+        App.Current?.IsDeskBoxWindow(candidateHwnd) == true &&
+        !TransientInputFocusGuard.IsCurrentProcessPopupBridge(candidateHwnd);
+
+    private void WidgetWindowBase_ActivatedForCompactFocusSync(
+        object sender,
+        WindowActivatedEventArgs args)
+    {
+        if (args.WindowActivationState == WindowActivationState.Deactivated)
+        {
+            UiDispatch.PostAfterCallback(() =>
+            {
+                if (!IsClosing && Win32Helper.IsWindowInCurrentProcess(HWnd))
+                {
+                    UpdateCompactViewState();
+                }
+            });
+        }
+    }
+
+    internal static bool ShouldDeferDesktopPinnedRestoreOnActivation(
+        bool isActivating,
+        bool hasDeferredRestoreForTextInput,
+        long elapsedSinceKeyboardRequestMs,
+        bool hasFocusedTextInputWithTransientForeground)
+    {
+        if (hasFocusedTextInputWithTransientForeground)
+        {
+            return true;
+        }
+
+        return isActivating &&
+               hasDeferredRestoreForTextInput &&
+               elapsedSinceKeyboardRequestMs >= 0 &&
+               elapsedSinceKeyboardRequestMs < 150;
+    }
+
+    internal static bool IsDesktopPinnedKeyboardActivationReason(string reason) =>
+        string.Equals(reason, "routed-keyboard-input", StringComparison.Ordinal) ||
+        string.Equals(reason, "keyboard-focus", StringComparison.Ordinal) ||
+        string.Equals(reason, "popup-keyboard-focus", StringComparison.Ordinal) ||
+        string.Equals(reason, "explicit-keyboard-input", StringComparison.Ordinal) ||
+        string.Equals(reason, "quick-capture-inline-composer", StringComparison.Ordinal) ||
+        string.Equals(reason, "quick-capture-new-detail", StringComparison.Ordinal) ||
+        string.Equals(reason, "quick-capture-detail-edit", StringComparison.Ordinal) ||
+        string.Equals(reason, "quick-capture-search", StringComparison.Ordinal) ||
+        string.Equals(reason, "search-widget-input", StringComparison.Ordinal) ||
+        string.Equals(reason, "search-widget-focus", StringComparison.Ordinal) ||
+        string.Equals(reason, "markdown-editor-proportional-focus", StringComparison.Ordinal) ||
+        string.Equals(reason, "todo-quick-add", StringComparison.Ordinal) ||
+        string.Equals(reason, "todo-detail-add", StringComparison.Ordinal) ||
+        string.Equals(reason, "todo-detail-draft", StringComparison.Ordinal) ||
+        string.Equals(reason, "todo-detail-editor", StringComparison.Ordinal) ||
+        string.Equals(reason, "todo-detail-notes", StringComparison.Ordinal) ||
+        string.Equals(reason, "todo-detail-title", StringComparison.Ordinal) ||
+        string.Equals(reason, "todo-inline-rename", StringComparison.Ordinal) ||
+        string.Equals(reason, "todo-custom-due", StringComparison.Ordinal) ||
+        string.Equals(reason, "todo-search", StringComparison.Ordinal) ||
+        string.Equals(reason, "widget-title-rename", StringComparison.Ordinal) ||
+        string.Equals(reason, "file-inline-rename", StringComparison.Ordinal) ||
+        string.Equals(reason, "custom-widget-input", StringComparison.Ordinal);
+
+    private static bool CanProceedAfterTransientMenuForegroundChange(
+        IntPtr targetWidgetHwnd,
+        string reason,
+        bool isKeyboardInput,
+        IntPtr foregroundAtEnqueue,
+        IntPtr foregroundNow)
+    {
+        if (!isKeyboardInput && !IsDesktopPinnedKeyboardActivationReason(reason))
+        {
+            return false;
+        }
+
+        // Never steal foreground away from another DeskBox top-level window
+        // (SearchPopupWindow, ClipboardQuickPasteWindow, WidgetEditorPopoverWindow,
+        // SettingsWindow, or a sibling widget that just claimed focus).
+        if (foregroundNow != IntPtr.Zero &&
+            foregroundNow != targetWidgetHwnd &&
+            IsOtherDeskBoxTopLevelWindow(targetWidgetHwnd, foregroundNow))
+        {
+            return false;
+        }
+
+        bool enqueueWasTransientMenuOrIme =
+            foregroundAtEnqueue == IntPtr.Zero ||
+            !Win32Helper.IsWindow(foregroundAtEnqueue) ||
+            !Win32Helper.IsWindowVisible(foregroundAtEnqueue) ||
+            IsDesktopShellRootWindow(foregroundAtEnqueue) ||
+            TransientInputFocusGuard.IsCurrentProcessPopupBridge(foregroundAtEnqueue) ||
+            TransientInputFocusGuard.IsWindowsTextInputExperienceWindow(foregroundAtEnqueue) ||
+            ShellContextMenuProxy.IsMenuRoundInFlight ||
+            ShellContextMenuProxy.WasMenuRoundRecentlyActive();
+        if (!enqueueWasTransientMenuOrIme)
+        {
+            return false;
+        }
+
+        if (!Win32Helper.IsAnyMouseButtonDown())
+        {
+            return true;
+        }
+
+        return foregroundNow == IntPtr.Zero ||
+               IsDesktopShellRootWindow(foregroundNow) ||
+               TransientInputFocusGuard.IsCurrentProcessPopupBridge(foregroundNow) ||
+               TransientInputFocusGuard.IsWindowsTextInputExperienceWindow(foregroundNow);
     }
 
     // ── Backdrop preference ────────────────────────────────────

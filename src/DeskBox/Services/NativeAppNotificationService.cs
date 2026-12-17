@@ -1,4 +1,4 @@
-using Microsoft.Windows.AppLifecycle;
+﻿using Microsoft.Windows.AppLifecycle;
 using Microsoft.Windows.AppNotifications;
 using Microsoft.Windows.AppNotifications.Builder;
 
@@ -39,7 +39,8 @@ public sealed record NativeAppNotificationActivation(
 public sealed record NativeAppNotificationOptions(
     string? Tag = null,
     string? Group = null,
-    AppNotificationScenario? Scenario = null);
+    AppNotificationScenario? Scenario = null,
+    bool MuteAudio = false);
 
 public sealed record NativeAppNotificationSnapshot(
     uint Id,
@@ -135,6 +136,7 @@ public sealed class NativeAppNotificationService : IDisposable
             AppNotificationManager.Default.NotificationInvoked += OnNotificationInvoked;
             AppNotificationManager.Default.Register();
             _isRegistered = true;
+            TrySyncStartMenuToastActivatorForUnpackaged();
             App.Log("[Notification] Native app notification registered");
             return true;
         }
@@ -211,6 +213,11 @@ public sealed class NativeAppNotificationService : IDisposable
             if (options?.Scenario is { } scenario)
             {
                 builder.SetScenario(scenario);
+            }
+
+            if (options?.MuteAudio == true)
+            {
+                builder.MuteAudio();
             }
 
             if (arguments is not null)
@@ -294,6 +301,30 @@ public sealed class NativeAppNotificationService : IDisposable
         }
     }
 
+    private static void TrySyncStartMenuToastActivatorForUnpackaged()
+    {
+        if (AppDistributionService.Current.IsStorePackageIdentity)
+        {
+            return;
+        }
+
+        try
+        {
+            using Microsoft.Win32.RegistryKey? key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                $@"Software\Classes\AppUserModelId\{JumpListService.AppUserModelId}");
+            if (key?.GetValue("CustomActivator") is string rawGuid &&
+                Guid.TryParse(rawGuid.Trim(), out Guid activatorClsid) &&
+                activatorClsid != Guid.Empty)
+            {
+                JumpListService.SyncStartMenuShortcutToastActivator(activatorClsid);
+            }
+        }
+        catch (Exception ex)
+        {
+            App.LogVerbose($"[Notification] Start Menu ToastActivatorCLSID sync skipped: {ex.Message}");
+        }
+    }
+
     public async Task<IReadOnlyList<NativeAppNotificationSnapshot>> GetAllAsync()
     {
         if (_isDisposed)
@@ -301,15 +332,28 @@ public sealed class NativeAppNotificationService : IDisposable
             throw new ObjectDisposedException(nameof(NativeAppNotificationService));
         }
 
-        IList<AppNotification> notifications =
-            await AppNotificationManager.Default.GetAllAsync();
-        return notifications
-            .Select(notification => new NativeAppNotificationSnapshot(
-                notification.Id,
-                notification.Tag ?? string.Empty,
-                notification.Group ?? string.Empty,
-                notification.Payload ?? string.Empty))
-            .ToArray();
+        if (!_isRegistered)
+        {
+            return [];
+        }
+
+        try
+        {
+            IList<AppNotification> notifications =
+                await AppNotificationManager.Default.GetAllAsync();
+            return notifications
+                .Select(notification => new NativeAppNotificationSnapshot(
+                    notification.Id,
+                    notification.Tag ?? string.Empty,
+                    notification.Group ?? string.Empty,
+                    notification.Payload ?? string.Empty))
+                .ToArray();
+        }
+        catch (Exception ex)
+        {
+            App.LogVerbose($"[Notification] GetAllAsync failed: {ex.Message}");
+            return [];
+        }
     }
 
     public async Task RemoveByTagAndGroupAsync(string tag, string group)
@@ -337,8 +381,15 @@ public sealed class NativeAppNotificationService : IDisposable
             return;
         }
 
-        await AppNotificationManager.Default.RemoveByTagAndGroupAsync(tag, group);
-        App.Log($"[Notification] Removed native app notification tag={tag} group={group}");
+        try
+        {
+            await AppNotificationManager.Default.RemoveByTagAndGroupAsync(tag, group);
+            App.Log($"[Notification] Removed native app notification tag={tag} group={group}");
+        }
+        catch (Exception ex)
+        {
+            App.LogVerbose($"[Notification] RemoveByTagAndGroupAsync failed tag={tag} group={group}: {ex.Message}");
+        }
     }
 
     public bool Unregister()
@@ -381,20 +432,34 @@ public sealed class NativeAppNotificationService : IDisposable
 
     private void OnNotificationInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args)
     {
-        var userInput = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var input in args.UserInput)
+        // Raised by the notification platform on a COM callback thread: a
+        // managed exception that escapes this handler takes the process down,
+        // and the input map is platform-provided. Queue what can be read and
+        // log the rest.
+        try
         {
-            if (!string.IsNullOrWhiteSpace(input.Key))
+            var userInput = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (args.UserInput is { } inputs)
             {
-                userInput[input.Key] = input.Value ?? string.Empty;
+                foreach (var input in inputs)
+                {
+                    if (!string.IsNullOrWhiteSpace(input.Key))
+                    {
+                        userInput[input.Key] = input.Value ?? string.Empty;
+                    }
+                }
             }
-        }
 
-        _activated(new NativeAppNotificationActivation(
-            args.Argument,
-            userInput,
-            NativeAppNotificationActivationSource.NotificationInvokedEvent,
-            DateTimeOffset.UtcNow,
-            Environment.ProcessId));
+            _activated(new NativeAppNotificationActivation(
+                args.Argument,
+                userInput,
+                NativeAppNotificationActivationSource.NotificationInvokedEvent,
+                DateTimeOffset.UtcNow,
+                Environment.ProcessId));
+        }
+        catch (Exception ex)
+        {
+            App.Log($"[Notification] Native notification invoked callback failed: {ex.Message}");
+        }
     }
 }

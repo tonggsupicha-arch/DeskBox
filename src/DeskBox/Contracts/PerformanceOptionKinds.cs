@@ -20,6 +20,9 @@ public static class PerformanceOptionKinds
     public const string HiddenCacheCleanupScopeWarm = "Warm";
     public const string HiddenCacheCleanupScopeAllRecreatable = "AllRecreatable";
 
+    /// <summary>The "Off" entry shared by the idle-cleanup and idle-trim combos.</summary>
+    public const int CleanupOff = -1;
+    public const int CleanupAfter10Seconds = 10;
     public const int CleanupAfter30Seconds = 30;
     public const int CleanupAfter1Minute = 60;
     public const int CleanupAfter2Minutes = 2 * 60;
@@ -56,9 +59,9 @@ public static class PerformanceOptionKinds
                 : CacheBudgetBalanced;
 
     public static string NormalizeHiddenCacheCleanupScope(string? scope) =>
-        string.Equals(scope, HiddenCacheCleanupScopeWarm, StringComparison.OrdinalIgnoreCase)
-            ? HiddenCacheCleanupScopeWarm
-            : HiddenCacheCleanupScopeAllRecreatable;
+        string.Equals(scope, HiddenCacheCleanupScopeAllRecreatable, StringComparison.OrdinalIgnoreCase)
+            ? HiddenCacheCleanupScopeAllRecreatable
+            : HiddenCacheCleanupScopeWarm;
 }
 
 /// <summary>
@@ -81,4 +84,6 @@ public sealed record PerformancePresentationSettings(
     bool AllowCompactAmbientAnimations,
     bool IdleWorkingSetTrimEnabled,
     bool ImmediateHiddenWorkingSetTrimEnabled,
-    bool QuiescenceWorkingSetTrimEnabled);
+    bool QuiescenceWorkingSetTrimEnabled,
+    bool KeepCapsuleContentWarm = false,
+    int IdleWorkingSetTrimDelaySeconds = PerformanceOptionKinds.CleanupAfter10Seconds);

@@ -22,6 +22,7 @@ internal sealed class FlyoutBridgeBandPromoter : IDisposable
 {
     private readonly DispatcherQueueTimer _timer;
     private readonly HashSet<IntPtr> _promoted = [];
+    private readonly HashSet<IntPtr> _wheelFilterAllowed = [];
 
     private FlyoutBridgeBandPromoter(DispatcherQueue queue)
     {
@@ -46,9 +47,23 @@ internal sealed class FlyoutBridgeBandPromoter : IDisposable
 
     private void PromoteNewBridges()
     {
+        // Pause topmost bridge promotion while an OLE or pointer drag is active so
+        // popup bridges never paint over Explorer's SysDragImage / drag ghost.
+        if (ActiveDeskBoxDragRegistry.HasActiveDrag ||
+            ActiveDeskBoxDragRegistry.HasActivePointerDragSession)
+        {
+            return;
+        }
+
+        bool elevated = DragDropPermissionService.IsCurrentProcessElevatedCached();
         foreach (IntPtr bridge in Win32Helper.GetVisiblePopupBridgeWindows())
         {
-            if (_promoted.Add(bridge))
+            if (elevated && _wheelFilterAllowed.Add(bridge))
+            {
+                Win32Helper.AllowMouseWheelMessagesForWindowTree(bridge);
+            }
+
+            if (!Win32Helper.IsWindowTopMost(bridge) && _promoted.Add(bridge))
             {
                 Win32Helper.SetWindowTopMost(bridge, showWindow: false);
             }
@@ -67,5 +82,6 @@ internal sealed class FlyoutBridgeBandPromoter : IDisposable
         }
 
         _promoted.Clear();
+        _wheelFilterAllowed.Clear();
     }
 }

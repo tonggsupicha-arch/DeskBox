@@ -35,20 +35,12 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
     private ShortcutNativeModule Native => s_nativeModule.Value;
 
     [Fact]
-    public void BackendPolicy_DefaultsToCSharpButForcesRustForNativeAot()
+    public void BackendPolicy_UnconditionallySelectsRust()
     {
+        Assert.Equal(ShortcutBackendMode.Rust, ShortcutBackendPolicy.Current);
         Assert.Equal(
-            ShortcutBackendMode.CSharp,
-            ShortcutBackendPolicy.Resolve(configuredValue: null, isDynamicCodeSupported: true));
-        Assert.Equal(
-            ShortcutBackendMode.CSharp,
-            ShortcutBackendPolicy.Resolve("invalid", isDynamicCodeSupported: true));
-        Assert.Equal(
-            ShortcutBackendMode.Rust,
-            ShortcutBackendPolicy.Resolve(" RuSt ", isDynamicCodeSupported: true));
-        Assert.Equal(
-            ShortcutBackendMode.Rust,
-            ShortcutBackendPolicy.Resolve(configuredValue: null, isDynamicCodeSupported: false));
+            [ShortcutBackendMode.Rust],
+            Enum.GetValues<ShortcutBackendMode>());
     }
 
     [Fact]
@@ -80,8 +72,12 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
     public void LoaderReadsCurrentAbiAndAllStage3C2Capabilities()
     {
         Assert.Equal(2u, Native.ProbeAbiVersion());
-        Assert.Equal(511ul, Native.ProbeCapabilities());
-        Assert.Equal(511ul, Native.Capabilities);
+        Assert.Equal(1023ul, Native.ProbeCapabilities());
+        Assert.Equal(1023ul, Native.Capabilities);
+        Assert.True(Native.HasInputHookV1);
+        Assert.Equal(16, System.Runtime.CompilerServices.Unsafe.SizeOf<ShortcutNativeModule.NativeMouseDownSample>());
+        Assert.Equal(64, System.Runtime.CompilerServices.Unsafe.SizeOf<ShortcutNativeModule.NativeInputHookRequest>());
+        Assert.Equal(80, System.Runtime.CompilerServices.Unsafe.SizeOf<ShortcutNativeModule.NativeInputHookResult>());
         Assert.NotEqual(0, Native.ModuleHandle);
         Assert.Equal(
             Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ShortcutNativeModule.DllName)),
@@ -133,7 +129,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             icon,
             -7);
 
-        ShortcutInfo csharp = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+        ShortcutInfo csharp = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
         ShortcutNativeCallResult rust = Native.ReadStoredRaw(link);
 
         Assert.True(rust.Success, rust.Detail);
@@ -152,7 +148,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             target,
             arguments: "\u2003  --diagnostic=\"值\"  \u3000");
 
-        bool csharpSuccess = DragDropPermissionService.TryReadShortcutWithCSharp(
+        bool csharpSuccess = Helpers.WindowsShellLinkTestOracle.TryReadShortcut(
             link,
             out string csharpTarget,
             out string csharpArguments);
@@ -175,13 +171,13 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             CreateTarget("long-unicode.exe"),
             arguments: $"\u3000{unicodeValue}\u2003");
 
-        ShortcutInfo csharpStored = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+        ShortcutInfo csharpStored = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
         ShortcutNativeCallResult rustStored = Native.ReadStoredRaw(link);
         Assert.True(rustStored.Success, rustStored.Detail);
         AssertShortcutEqual(csharpStored, rustStored.Metadata!);
-        Assert.Equal(1u << 2, rustStored.SourceTruncatedFields);
+        Assert.Equal(0u, rustStored.SourceTruncatedFields);
 
-        bool csharpDiagnosticSuccess = DragDropPermissionService.TryReadShortcutWithCSharp(
+        bool csharpDiagnosticSuccess = Helpers.WindowsShellLinkTestOracle.TryReadShortcut(
             link,
             out string csharpTarget,
             out string csharpArguments);
@@ -195,9 +191,9 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
     }
 
     [Theory]
-    [InlineData(259)]
-    [InlineData(260)]
-    [InlineData(261)]
+    [InlineData(4095)]
+    [InlineData(4096)]
+    [InlineData(4097)]
     public void StoredRaw_ArgumentBoundariesMatchCSharpOracle(int length)
     {
         string link = CreatePathShortcut(
@@ -205,7 +201,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             CreateTarget($"stored-{length}.exe"),
             arguments: new string('x', length));
 
-        ShortcutInfo csharp = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+        ShortcutInfo csharp = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
         ShortcutNativeCallResult rust = Native.ReadStoredRaw(link);
 
         Assert.True(rust.Success, rust.Detail);
@@ -214,9 +210,9 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
     }
 
     [Theory]
-    [InlineData(511)]
-    [InlineData(512)]
-    [InlineData(513)]
+    [InlineData(4095)]
+    [InlineData(4096)]
+    [InlineData(4097)]
     public void EffectiveDiagnostic_ArgumentBoundariesMatchCSharpOracle(int length)
     {
         string link = CreatePathShortcut(
@@ -224,7 +220,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             CreateTarget($"diagnostic-{length}.exe"),
             arguments: new string('y', length));
 
-        bool csharpSuccess = DragDropPermissionService.TryReadShortcutWithCSharp(
+        bool csharpSuccess = Helpers.WindowsShellLinkTestOracle.TryReadShortcut(
             link,
             out string csharpTarget,
             out string csharpArguments);
@@ -243,7 +239,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
         string target = Path.Combine(_tempRoot, "missing", "application.exe");
         string link = CreatePathShortcut("missing-target.lnk", target);
 
-        ShortcutInfo csharp = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+        ShortcutInfo csharp = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
         ShortcutNativeCallResult rust = Native.ReadStoredRaw(link);
 
         Assert.True(rust.Success, rust.Detail);
@@ -261,7 +257,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             target,
             arguments: "--special");
 
-        ShortcutInfo csharp = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+        ShortcutInfo csharp = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
         ShortcutNativeCallResult rust = Native.ReadStoredRaw(link);
 
         Assert.True(rust.Success, rust.Detail);
@@ -279,7 +275,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             fullTarget,
             relativeTarget);
 
-        ShortcutInfo csharp = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+        ShortcutInfo csharp = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
         ShortcutNativeCallResult rust = Native.ReadStoredRaw(link);
 
         Assert.True(rust.Success, rust.Detail);
@@ -294,12 +290,20 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
         (bool csharpStoredSuccess, ShortcutInfo? csharpStored) = TryReadStoredCSharp(link);
         ShortcutNativeCallResult rustStored = Native.ReadStoredRaw(link);
         Assert.Equal(csharpStoredSuccess, rustStored.Success);
+        if (!rustStored.Success)
+        {
+            Assert.True(rustStored.IsExpectedPidlOnlyOutcome, rustStored.Detail);
+        }
+
+        ShortcutNativeCallResult missingStored = Native.ReadStoredRaw(
+            Path.Combine(_tempRoot, "missing-nonexistent.lnk"));
+        Assert.False(missingStored.IsExpectedPidlOnlyOutcome);
         if (csharpStoredSuccess)
         {
             AssertShortcutEqual(csharpStored!, rustStored.Metadata!);
         }
 
-        bool csharpDiagnosticSuccess = DragDropPermissionService.TryReadShortcutWithCSharp(
+        bool csharpDiagnosticSuccess = Helpers.WindowsShellLinkTestOracle.TryReadShortcut(
             link,
             out string csharpTarget,
             out string csharpArguments);
@@ -310,6 +314,26 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             Assert.Equal(csharpTarget, rustDiagnostic.Metadata!.TargetPath);
             Assert.Equal(csharpArguments, rustDiagnostic.Metadata.Arguments);
         }
+    }
+
+    [Fact]
+    public void StoredRaw_NamespaceLinkWithUnavailableDescriptionRetainsIconAndArguments()
+    {
+        string path = CreatePidlShortcut("virtual.lnk", "shell:ControlPanelFolder", link =>
+        {
+            link.SetDescription(@"@%windir%\DeskBox-missing-resource.dll,-7003");
+            link.SetArguments("--virtual");
+            link.SetIconLocation(Path.Combine(Environment.SystemDirectory, "shell32.dll"), 17);
+        });
+        ShortcutNativeCallResult read = Native.ReadStoredRaw(path);
+
+        Assert.True(read.Success, read.Detail);
+        Assert.Empty(read.Metadata!.TargetPath);
+        Assert.Empty(read.Metadata.Description);
+        Assert.Equal(ShortcutNativeModule.HResultFail, read.DescriptionHResult);
+        Assert.Equal(StoredRawFieldMask, read.AttemptedFields);
+        Assert.Equal("--virtual", read.Metadata.Arguments);
+        Assert.Equal(17, read.Metadata.IconIndex);
     }
 
     [Fact]
@@ -447,7 +471,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             Path.Combine(_tempRoot, "folder target")).FullName;
         string csharpFolderLink = Path.Combine(_tempRoot, "folder-csharp.lnk");
         string rustFolderLink = Path.Combine(_tempRoot, "folder-rust.lnk");
-        ShortcutHelper.CreateOrUpdateFolderShortcutWithCSharp(
+        Helpers.WindowsShellLinkTestOracle.CreateOrUpdateFolderShortcut(
             csharpFolderLink,
             folderTarget,
             "folder description");
@@ -469,7 +493,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
         File.WriteAllBytes(appIcon, [0]);
         string csharpAppLink = Path.Combine(_tempRoot, "application-csharp.lnk");
         string rustAppLink = Path.Combine(_tempRoot, "application-rust.lnk");
-        DragDropPermissionService.CreateOrUpdateShortcutWithCSharp(
+        Helpers.WindowsShellLinkTestOracle.CreateOrUpdateShortcut(
             csharpAppLink,
             appTarget,
             "--application",
@@ -495,7 +519,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
         string rustLink = Path.Combine(_tempRoot, "shell-namespace-rust.lnk");
         const string parsingName = "shell:RecycleBinFolder";
         const string description = "Shell namespace shortcut";
-        ShortcutHelper.CreateShellNamespaceShortcutWithCSharp(
+        Helpers.WindowsShellLinkTestOracle.CreateShellNamespaceShortcut(
             csharpLink,
             parsingName,
             description);
@@ -514,7 +538,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
         Assert.Equal(0, write.DescriptionHResult);
         AssertStoredLinksEqual(csharpLink, rustLink);
         Assert.Empty(
-            ShortcutHelper.ReadStoredMetadataWithCSharpUncached(rustLink).TargetPath);
+            Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(rustLink).TargetPath);
     }
 
     [Fact]
@@ -542,7 +566,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
         string folderTarget = Directory.CreateDirectory(
             Path.Combine(_tempRoot, "overwrite folder")).FullName;
 
-        ShortcutHelper.CreateOrUpdateFolderShortcutWithCSharp(
+        Helpers.WindowsShellLinkTestOracle.CreateOrUpdateFolderShortcut(
             csharpLink,
             folderTarget,
             "new description");
@@ -558,7 +582,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
 
         Assert.True(write.Success, write.Detail);
         AssertStoredLinksEqual(csharpLink, rustLink);
-        ShortcutInfo actual = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(rustLink);
+        ShortcutInfo actual = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(rustLink);
         Assert.Equal(string.Empty, actual.Arguments);
         Assert.Equal(string.Empty, actual.IconLocation);
         Assert.Equal(0, actual.IconIndex);
@@ -649,7 +673,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
                     iconPath,
                     index));
             Assert.True(write.Success, write.Detail);
-            ShortcutInfo stored = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+            ShortcutInfo stored = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
             Assert.Equal(arguments, stored.Arguments);
             Assert.Equal(index, stored.IconIndex);
         })).ToArray();
@@ -670,7 +694,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             link,
             new ShortcutInfo(target, string.Empty, string.Empty, _tempRoot, string.Empty, 0));
         Assert.True(write.Success, write.Detail);
-        ShortcutInfo stored = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+        ShortcutInfo stored = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
         Assert.Equal(string.Empty, stored.IconLocation);
         Assert.Equal(0, stored.IconIndex);
     }
@@ -740,7 +764,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
 
         Task[] reads = Enumerable.Range(0, 32).Select(_ => Task.Run(() =>
         {
-            ShortcutInfo csharp = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+            ShortcutInfo csharp = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
             ShortcutNativeCallResult rust = Native.ReadStoredRaw(link);
             Assert.True(rust.Success, rust.Detail);
             AssertShortcutEqual(csharp, rust.Metadata!);
@@ -751,7 +775,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
 
     private ShortcutNativeCallResult AssertResolveEqual(string link, ushort timeoutMs)
     {
-        ShortcutInfo? csharp = ShortcutHelper.ResolveWithCSharp(link, timeoutMs);
+        ShortcutInfo? csharp = Helpers.WindowsShellLinkTestOracle.Resolve(link, timeoutMs);
         ShortcutNativeCallResult rust = Native.ResolveNoUi(link, timeoutMs);
 
         Assert.NotNull(csharp);
@@ -763,7 +787,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
 
     private void AssertStoredEqual(string link)
     {
-        ShortcutInfo csharp = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link);
+        ShortcutInfo csharp = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link);
         ShortcutNativeCallResult rust = Native.ReadStoredRaw(link);
         Assert.True(rust.Success, rust.Detail);
         AssertShortcutEqual(csharp, rust.Metadata!);
@@ -771,8 +795,8 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
 
     private static void AssertStoredLinksEqual(string expectedLink, string actualLink)
     {
-        ShortcutInfo expected = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(expectedLink);
-        ShortcutInfo actual = ShortcutHelper.ReadStoredMetadataWithCSharpUncached(actualLink);
+        ShortcutInfo expected = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(expectedLink);
+        ShortcutInfo actual = Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(actualLink);
         AssertShortcutEqual(expected, actual);
     }
 
@@ -811,7 +835,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
         }
     }
 
-    private string CreatePidlShortcut(string name, string parsingName)
+    private string CreatePidlShortcut(string name, string parsingName, Action<IShellLinkW>? configure = null)
     {
         int hresult = SHParseDisplayName(parsingName, 0, out nint pidl, 0, out _);
         Marshal.ThrowExceptionForHR(hresult);
@@ -823,6 +847,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             {
                 link.SetIDList(pidl);
                 link.SetDescription("PIDL shortcut");
+                configure?.Invoke(link);
                 ((IPersistFile)link).Save(linkPath, true);
                 return linkPath;
             }
@@ -861,7 +886,7 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
     {
         try
         {
-            return (true, ShortcutHelper.ReadStoredMetadataWithCSharpUncached(link));
+            return (true, Helpers.WindowsShellLinkTestOracle.ReadStoredMetadataUncached(link));
         }
         catch
         {
@@ -901,6 +926,260 @@ public sealed class ShortcutNativeDifferentialTests : IDisposable
             throw new Xunit.Sdk.XunitException($"{apartment} test thread failed: {failure}");
         }
     }
+
+    private string DirectoryOfLength(int length)
+    {
+        string path = _tempRoot;
+        while (length - path.Length > 9)
+        {
+            path = Path.Combine(path, length - path.Length == 10 ? "seven77" : "shortdir");
+        }
+        if (path.Length < length)
+            path = Path.Combine(path, new string('x', length - path.Length - 1));
+        Assert.Equal(length, path.Length);
+        Directory.CreateDirectory(StorageMigrationNativeMethods.Extended(path));
+        return path;
+    }
+
+    [Theory]
+    [InlineData(258)]
+    [InlineData(259)]
+    [InlineData(260)]
+    [InlineData(380)]
+    public void WorkingDirectoryBoundary_PreservesArgumentsAndSafeDirectory(int length)
+    {
+        string dir = DirectoryOfLength(length);
+        string link = Path.Combine(_tempRoot, "cwd.lnk");
+        const string args = "--label \"a b\"";
+        var write = Native.WriteShortcut(link, new(CreateTarget("target.txt"), "", args, dir, "", 0));
+        Assert.True(write.Success, write.Detail);
+        var metadata = Native.ReadStoredRaw(link).Metadata!;
+        Assert.Equal(args, metadata.Arguments);
+        string safe = ShellLinkVtableInterop.NormalizeWorkingDirectoryForShortcut(dir);
+        Assert.Equal(safe, metadata.WorkingDirectory, ignoreCase: true);
+        if (length <= 259)
+        {
+            Assert.Equal(dir, safe);
+            Assert.Equal(0u, Native.ReadStoredRaw(link).SourceTruncatedFields);
+        }
+        if (length == 380) Assert.Empty(safe);
+        if (safe.Length != 0)
+        {
+            Assert.True(Win32Helper.TryGetFinalPath(dir, out string intended));
+            Assert.True(Win32Helper.TryGetFinalPath(safe, out string persisted));
+            Assert.Equal(intended, persisted, ignoreCase: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnstampedPidlRecoversFullTargetAcrossBoundary(bool splitSurrogate)
+    {
+        string parent = DirectoryOfLength(248);
+        string prefix = Path.Combine(parent, new string('x', splitSurrogate ? 9 : 10));
+        Assert.Equal(splitSurrogate ? 258 : 259, prefix.Length);
+        File.WriteAllText(prefix, "prefix");
+        string full = prefix + (splitSurrogate ? "🚀" : "") + ".complete.txt";
+        File.WriteAllText(StorageMigrationNativeMethods.Extended(full), "expected");
+        string link = CreatePidlShortcut("pidl-long.lnk", full);
+        // No persisted PKEY_Link_TargetParsingPath can supply the missing suffix in this fixture.
+        byte[] propertyFormat = new Guid("B9B4B3FC-2B51-4A42-B5D8-324146AFCF25").ToByteArray();
+        Assert.Equal(-1, File.ReadAllBytes(link).AsSpan().IndexOf(propertyFormat));
+        foreach (var read in new[] { Native.ReadStoredRaw(link), Native.ReadEffectiveDiagnostic(link), Native.ResolveNoUi(link) })
+        {
+            Assert.True(read.Success, read.Detail);
+            Assert.Equal(full, ExpandShortTargetIfCompressed(read.Metadata!.TargetPath), ignoreCase: true);
+            Assert.Equal(0u, read.SourceTruncatedFields & 1u);
+        }
+        Assert.Equal(full, ShortcutHelper.ReadStoredMetadata(link)!.TargetPath, ignoreCase: true);
+        Assert.Equal(full, ShortcutHelper.TryReadEffectiveTargetPath(link), ignoreCase: true);
+        Assert.True(ShortcutTargetProbe.TryResolveShortcutLocalTarget(link, prefix, out string resolved, out bool folder, out _));
+        Assert.False(folder);
+        Assert.Equal(full, resolved, ignoreCase: true);
+        Assert.Equal("expected", File.ReadAllText(ShortcutHelper.Resolve(link)!.TargetPath));
+    }
+
+    [Fact]
+    public void Rebase_LongThenShortPreservesArgumentsAndOriginalShellState()
+    {
+        string first = Directory.CreateDirectory(Path.Combine(_tempRoot, "first")).FullName;
+        string deep = DirectoryOfLength(380);
+        string last = Directory.CreateDirectory(Path.Combine(_tempRoot, "last")).FullName;
+        const string args = "--label \"a b\"";
+        foreach (string dir in new[] { first, deep, last })
+            File.WriteAllText(StorageMigrationNativeMethods.Extended(Path.Combine(dir, "target.txt")), "fixture");
+        string link = CreatePathShortcut("rebased.lnk", Path.Combine(first, "target.txt"), "fixture note", args, first);
+        var originalShellLink = (IShellLinkW)new ShellLink();
+        try
+        {
+            ((IPersistFile)originalShellLink).Load(link, 0);
+            originalShellLink.SetHotkey(0x024A);
+            originalShellLink.SetShowCmd(3);
+            ((IPersistFile)originalShellLink).Save(link, true);
+        }
+        finally { Marshal.FinalReleaseComObject(originalShellLink); }
+        Assert.True(DragDropPermissionService.TrySetShortcutRunAsFlag(link, true, out _, out var error), error);
+        foreach (var (from, to) in new[] { (first, deep), (deep, last) })
+        {
+            var rewritten = ShortcutHelper.RebaseMovedShortcuts([(from, to), (link, link)]);
+            Assert.True(rewritten.Contains(link), $"Rebase from {from.Length} to {to.Length} code units failed.");
+            var after = Native.ReadStoredRaw(link).Metadata!;
+            Assert.Equal(Path.Combine(to, "target.txt"), after.TargetPath, ignoreCase: true);
+            Assert.Equal(args, after.Arguments);
+            Assert.Equal("fixture note", after.Description);
+            Assert.Empty(after.WorkingDirectory);
+            Assert.True(ShortcutHelper.HasRunAsUserFlag(link));
+            var loaded = (IShellLinkW)new ShellLink();
+            try
+            {
+                ((IPersistFile)loaded).Load(link, 0);
+                loaded.GetHotkey(out short hotkey);
+                loaded.GetShowCmd(out int show);
+                Assert.Equal(0x024A, hotkey);
+                Assert.Equal(3, show);
+            }
+            finally { Marshal.FinalReleaseComObject(loaded); }
+        }
+    }
+
+    [Fact]
+    public void LinksInDeepDirectories_AreWrittenAndRebasedAtTheirExactFilenames()
+    {
+        string directory = DirectoryOfLength(380);
+        string originalTarget = CreateTarget("original.txt");
+        string newTarget = CreateTarget("new.txt");
+        string link = Path.Combine(directory, "deep.lnk");
+        Assert.True(Native.WriteShortcut(link, new(originalTarget, "note", "two words", "", "", 0)).Success);
+        Assert.True(File.Exists(link));
+        Assert.Contains(link, ShortcutHelper.RebaseMovedShortcuts([(originalTarget, newTarget), (link, link)]));
+        var stored = Native.ReadStoredRaw(link).Metadata!;
+        Assert.Equal(newTarget, stored.TargetPath, ignoreCase: true);
+        Assert.Equal("two words", stored.Arguments);
+        Assert.Equal(3, Directory.EnumerateFiles(_tempRoot, "*", SearchOption.AllDirectories).Count());
+    }
+
+    [Fact]
+    public void Probe_KeepsTrailingSpaceDistinctFromOrdinaryPath()
+    {
+        string ordinary = Path.Combine(_tempRoot, "literal");
+        string literal = StorageMigrationNativeMethods.Extended(ordinary + " ");
+        File.WriteAllText(literal, "expected");
+        try
+        {
+            string link = CreatePathShortcut("literal.lnk", CreateTarget("other.txt"));
+            Assert.False(File.Exists(ordinary));
+            Assert.Equal(ShortcutTargetStatus.Existing, ShortcutTargetProbe.Probe(link, literal).Status);
+            Assert.Equal(literal, ShortcutLaunchPolicy.ExpandTargetPath(literal));
+        }
+        finally { File.Delete(literal); }
+    }
+
+    [Fact]
+    public void FailedStagedReadback_PreservesOriginalBytes()
+    {
+        string target = CreateTarget("probe.txt");
+        string original = CreatePathShortcut("original.lnk", target, arguments: "original argument");
+        string staged = CreatePathShortcut("staged.lnk", target, arguments: "different argument");
+        byte[] before = File.ReadAllBytes(original);
+        var expected = new ShellLinkVtableInterop.RebaseFields(target, "", "", 0, "original argument", "", 0, 1, false, false);
+        Assert.False(ShellLinkVtableInterop.CommitVerifiedRebase(staged, original, expected));
+        Assert.Equal(before, File.ReadAllBytes(original));
+    }
+
+    [Theory]
+    [InlineData(@"\\?\C:\folder \file.txt", ShortcutTargetKind.LocalFileSystem)]
+    [InlineData(@"\\?\UNC\server\share\a", ShortcutTargetKind.Unc)]
+    [InlineData(@"\\server\share\a", ShortcutTargetKind.Unc)]
+    [InlineData(@"\\.\pipe\sample", ShortcutTargetKind.Unknown)]
+    [InlineData(@"\\?\Volume{00000000-0000-0000-0000-000000000000}\", ShortcutTargetKind.Unknown)]
+    public void ClassifiesExtendedNamesWithoutProbingDevices(string path, object expected) =>
+        Assert.Equal((ShortcutTargetKind)expected, ShortcutTargetProbe.Classify(path));
+
+    [Theory]
+    [InlineData(@"\\?\C:\a\file", @"C:\a\file")]
+    [InlineData(@"\\?\UNC\host\share\file", @"\\host\share\file")]
+    [InlineData(@"\\?\C:\file ", @"\\?\C:\file ")]
+    [InlineData(@"\\?\C:\file.", @"\\?\C:\file.")]
+    [InlineData(@"\\?\C:\COM¹.log", @"\\?\C:\COM¹.log")]
+    public void OnlyOrdinaryExtendedNamesLosePrefix(string input, string expected) =>
+        Assert.Equal(expected, ShortcutShellPath.NormalizePrefix(input));
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void LongPathShortcut_CreateAndResolveRoundTripsAcrossManagedAndRustNative(bool extended, bool longCwd)
+    {
+        string segment = new('p', 90);
+        string longFolder = Path.Combine(_tempRoot, segment, segment, segment + "_folder");
+        string longTargetFile = Path.Combine(longFolder, "deep-target-application.exe");
+        Assert.True(longFolder.Length > 265);
+        Assert.True(longTargetFile.Length > 280);
+
+        Directory.CreateDirectory(StorageMigrationNativeMethods.Extended(longFolder));
+        File.WriteAllBytes(StorageMigrationNativeMethods.Extended(longTargetFile), "MZ"u8.ToArray());
+
+        string expectedFolderTarget = Path.GetFullPath(longFolder);
+        string expectedFileTarget = Path.GetFullPath(longTargetFile);
+
+        string managedFolderShortcut = Path.Combine(_tempRoot, "long-managed-folder.lnk");
+        ShortcutHelper.CreateOrUpdateFolderShortcut(
+            managedFolderShortcut,
+            longFolder,
+            "Long folder shortcut");
+        ShortcutHelper.InvalidateStoredMetadataCache(managedFolderShortcut);
+
+        ShortcutInfo? managedStored = ShortcutHelper.ReadStoredMetadata(managedFolderShortcut);
+        ShortcutInfo? managedResolved = ShortcutHelper.Resolve(managedFolderShortcut);
+        Assert.NotNull(managedStored);
+        Assert.NotNull(managedResolved);
+        Assert.Equal(expectedFolderTarget, managedStored!.TargetPath, ignoreCase: true);
+        Assert.Equal(expectedFolderTarget, managedResolved!.TargetPath, ignoreCase: true);
+
+        string rustFileShortcut = Path.Combine(_tempRoot, "long-rust-file.lnk");
+        ShortcutNativeWriteCallResult writeResult = Native.WriteShortcut(
+            rustFileShortcut,
+            new ShortcutInfo(
+                extended ? StorageMigrationNativeMethods.Extended(longTargetFile) : longTargetFile,
+                "Long file shortcut",
+                "--mode long-path",
+                longCwd ? longFolder : _tempRoot,
+                string.Empty,
+                0));
+        Assert.True(writeResult.Success, writeResult.Detail);
+
+        ShortcutNativeCallResult rustStored = Native.ReadStoredRaw(rustFileShortcut);
+        ShortcutNativeCallResult rustDiagnostic = Native.ReadEffectiveDiagnostic(rustFileShortcut);
+        ShortcutNativeCallResult rustResolved = Native.ResolveNoUi(rustFileShortcut);
+        ShortcutHelper.InvalidateStoredMetadataCache(rustFileShortcut);
+        ShortcutInfo? unifiedStored = ShortcutHelper.ReadStoredMetadata(rustFileShortcut);
+        string? unifiedEffective = ShortcutHelper.TryReadEffectiveTargetPath(rustFileShortcut);
+        ShortcutInfo? unifiedResolved = ShortcutHelper.Resolve(rustFileShortcut);
+
+        Assert.True(rustStored.Success, rustStored.Detail);
+        Assert.True(rustDiagnostic.Success, rustDiagnostic.Detail);
+        Assert.True(rustResolved.Success, rustResolved.Detail);
+        Assert.NotNull(rustStored.Metadata);
+        Assert.NotNull(rustDiagnostic.Metadata);
+        Assert.NotNull(rustResolved.Metadata);
+        Assert.Equal(expectedFileTarget, ExpandShortTargetIfCompressed(rustStored.Metadata!.TargetPath), ignoreCase: true);
+        Assert.Equal(expectedFileTarget, ExpandShortTargetIfCompressed(rustDiagnostic.Metadata!.TargetPath), ignoreCase: true);
+        Assert.Equal(expectedFileTarget, ExpandShortTargetIfCompressed(rustResolved.Metadata!.TargetPath), ignoreCase: true);
+        Assert.NotNull(unifiedStored);
+        Assert.Equal(expectedFileTarget, unifiedStored!.TargetPath, ignoreCase: true);
+        Assert.Equal(expectedFileTarget, unifiedEffective, ignoreCase: true);
+        Assert.NotNull(unifiedResolved);
+        Assert.Equal(expectedFileTarget, unifiedResolved!.TargetPath, ignoreCase: true);
+        Assert.Equal("--mode long-path", unifiedResolved.Arguments);
+    }
+
+    private static string ExpandShortTargetIfCompressed(string path) =>
+            StorageMigrationNativeMethods.TryExpandShortPathExceedingMaxPath(path, out string expanded)
+                ? expanded
+                : path;
+
 
     public void Dispose()
     {

@@ -10,12 +10,63 @@ namespace DeskBox.Controls.WidgetContents;
 
 public sealed class GlanceWidgetContentAdapter :
     WidgetContentAdapterBase,
-    IWidgetResponsiveLayoutContent
+    IWidgetResponsiveLayoutContent,
+    IWidgetPerformanceAwareContent,
+    IWidgetFullBleedCornerContent
 {
-    private string? _compactBackgroundPath;
-    private int _compactBackgroundDecodeWidth;
-    private ImageSource? _compactBackground;
+    private readonly GlanceCompactBackgroundState _compactBackgroundState = new();
     private long _compactBackgroundEstimatedBytes;
+    private bool _isWindowVisible = true;
+    private bool _isCompactCollapsed;
+    private bool _shellCustomBackgroundActive;
+    private CornerRadius? _hostContentCornerRadius;
+
+    public event Action? OuterCornerFillOpacityChanged;
+
+    public bool HasOpaqueOuterCornerFill =>
+        !_shellCustomBackgroundActive &&
+        ViewModel.HasVisibleCurrentImage &&
+        ViewModel.BackgroundImageOpacity >= 0.98;
+
+    public void ApplyHostContentCornerRadius(CornerRadius contentCornerRadius)
+    {
+        _hostContentCornerRadius = contentCornerRadius;
+        (MaterializedView as GlanceWidgetContent)?.ApplyHostContentCornerRadius(contentCornerRadius);
+    }
+
+    protected override void OnViewMaterialized(FrameworkElement view)
+    {
+        base.OnViewMaterialized(view);
+        if (view is GlanceWidgetContent glanceView)
+        {
+            if (_hostContentCornerRadius is { } cornerRadius)
+            {
+                glanceView.ApplyHostContentCornerRadius(cornerRadius);
+            }
+
+            glanceView.SetShellCustomBackgroundActive(_shellCustomBackgroundActive);
+            glanceView.OnWindowVisibilityChanged(_isWindowVisible);
+            glanceView.OnCompactStateChanged(_isCompactCollapsed);
+        }
+    }
+
+    internal void SetShellCustomBackgroundActive(bool active)
+    {
+        if (_shellCustomBackgroundActive == active)
+        {
+            return;
+        }
+
+        _shellCustomBackgroundActive = active;
+        (MaterializedView as GlanceWidgetContent)?.SetShellCustomBackgroundActive(active);
+        OuterCornerFillOpacityChanged?.Invoke();
+    }
+
+    private void ClearCompactBackgroundCache()
+    {
+        _compactBackgroundState.Clear();
+        SetCompactBackgroundEstimatedBytes(0);
+    }
 
     public GlanceWidgetContentAdapter(
         WidgetConfig config,
@@ -47,6 +98,19 @@ public sealed class GlanceWidgetContentAdapter :
             () => (viewFactory ?? (vm => new GlanceWidgetContent(vm)))(viewModel))
     {
         ViewModel = viewModel;
+        _shellCustomBackgroundActive = WidgetBackgroundCustomization.HasCustomBackground(config);
+        ViewModel.PropertyChanged += ViewModel_PropertyChanged;
+    }
+
+    private void ViewModel_PropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(e.PropertyName) ||
+            e.PropertyName is nameof(GlanceWidgetViewModel.HasVisibleCurrentImage) or
+                nameof(GlanceWidgetViewModel.BackgroundImageOpacity) or
+                nameof(GlanceWidgetViewModel.AppearanceRevision))
+        {
+            OuterCornerFillOpacityChanged?.Invoke();
+        }
     }
 
     public GlanceWidgetViewModel ViewModel { get; }
@@ -61,11 +125,29 @@ public sealed class GlanceWidgetContentAdapter :
 
     public override void OnDeactivated() => ViewModel.OnDeactivated();
 
-    public override void OnWindowVisibilityChanged(bool visible) => ViewModel.OnWindowVisibilityChanged(visible);
+    public override void OnWindowVisibilityChanged(bool visible)
+    {
+        _isWindowVisible = visible;
+        ViewModel.OnWindowVisibilityChanged(visible);
+        (MaterializedView as GlanceWidgetContent)?.OnWindowVisibilityChanged(visible);
+        if (!visible)
+        {
+            ClearCompactBackgroundCache();
+        }
+    }
 
     public override void OnWindowRevealCompleted() => ViewModel.OnWindowRevealCompleted();
 
-    public override void OnCompactStateChanged(bool collapsed) => ViewModel.OnCompactStateChanged(collapsed);
+    public override void OnCompactStateChanged(bool collapsed)
+    {
+        _isCompactCollapsed = collapsed;
+        ViewModel.OnCompactStateChanged(collapsed);
+        (MaterializedView as GlanceWidgetContent)?.OnCompactStateChanged(collapsed);
+        if (!collapsed)
+        {
+            ClearCompactBackgroundCache();
+        }
+    }
 
     public void BeginResponsiveLayoutTransition(double targetContentWidth, double targetContentHeight, bool isCollapsing)
         => ViewModel.UpdateAvailableSize(targetContentWidth, targetContentHeight);
@@ -77,22 +159,32 @@ public sealed class GlanceWidgetContentAdapter :
     {
     }
 
+    public void ApplyPerformanceSettings()
+    {
+        (MaterializedView as GlanceWidgetContent)?.ApplyPerformanceSettings();
+    }
+
     public ImageSource? GetCompactBackgroundImage(int decodePixelWidth)
     {
-        string? path = ViewModel.CurrentImagePath;
-        if (string.Equals(path, _compactBackgroundPath, StringComparison.OrdinalIgnoreCase) &&
-            _compactBackgroundDecodeWidth == decodePixelWidth)
+        if (!_isCompactCollapsed || !_isWindowVisible)
         {
-            return _compactBackground;
+            ClearCompactBackgroundCache();
+            return null;
         }
 
-        _compactBackgroundPath = path;
-        _compactBackgroundDecodeWidth = decodePixelWidth;
-        _compactBackground = null;
-        SetCompactBackgroundEstimatedBytes(0);
+        string? path = ViewModel.CurrentImagePath;
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
+            ClearCompactBackgroundCache();
             return null;
+        }
+
+        GlanceCompactBackgroundRequest? pendingRequest = _compactBackgroundState.BeginRequest(
+            path,
+            decodePixelWidth);
+        if (pendingRequest is not { } request)
+        {
+            return _compactBackgroundState.ActiveImage as ImageSource;
         }
 
         try
@@ -102,21 +194,44 @@ public sealed class GlanceWidgetContentAdapter :
                 DecodePixelType = DecodePixelType.Physical,
                 DecodePixelWidth = Math.Max(1, decodePixelWidth)
             };
+            _compactBackgroundState.AttachStartedLoad(request, bitmap);
+            if (!request.IsInitialImmediateLoad)
+            {
+                bitmap.ImageOpened += (_, _) =>
+                {
+                    if (!_isCompactCollapsed || !_isWindowVisible)
+                    {
+                        return;
+                    }
+
+                    if (_compactBackgroundState.TryCompletePending(request.Token))
+                    {
+                        SetCompactBackgroundEstimatedBytes((long)request.DecodePixelWidth * request.DecodePixelWidth * 4);
+                        ViewModel.NotifyCompactBackgroundReady();
+                    }
+                };
+                bitmap.ImageFailed += (_, _) => _compactBackgroundState.OnFailed(request.Token);
+            }
+            else
+            {
+                SetCompactBackgroundEstimatedBytes((long)decodePixelWidth * decodePixelWidth * 4);
+            }
+
             // Streamed like the expanded surface: URI loads would accumulate
             // one un-evictable framework cache entry per rotation step the
-            // capsule has shown. The bitmap fills in when the decode
-            // completes, matching the URI path's own async first-load.
+            // capsule has shown. On subsequent image switches we keep returning
+            // the previous decoded bitmap until ImageOpened promotes the new
+            // frame, avoiding blank flashes mid-decode.
             _ = GlanceImageStreamLoader.LoadAsync(bitmap, path);
-            _compactBackground = bitmap;
             PerformanceLogger.RecordGlanceCompactBackgroundDecode();
-            SetCompactBackgroundEstimatedBytes((long)decodePixelWidth * decodePixelWidth * 4);
         }
         catch (Exception ex)
         {
+            _compactBackgroundState.OnFailed(request.Token);
             App.LogVerbose($"[GlanceWidget] Compact background failed for '{path}': {ex.Message}");
         }
 
-        return _compactBackground;
+        return _compactBackgroundState.ActiveImage as ImageSource;
     }
 
     private void SetCompactBackgroundEstimatedBytes(long estimatedBytes)
@@ -131,11 +246,17 @@ public sealed class GlanceWidgetContentAdapter :
         }
     }
 
+    protected override void OnHibernatingView(FrameworkElement view)
+    {
+        (view as GlanceWidgetContent)?.Dispose();
+    }
+
     protected override void Dispose(bool disposing)
     {
-        _compactBackground = null;
-        _compactBackgroundPath = null;
+        _compactBackgroundState.Clear();
         SetCompactBackgroundEstimatedBytes(0);
+        ViewModel.PropertyChanged -= ViewModel_PropertyChanged;
+        (MaterializedView as GlanceWidgetContent)?.Dispose();
         ViewModel.Dispose();
     }
 }

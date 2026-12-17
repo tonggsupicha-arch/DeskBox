@@ -1,4 +1,5 @@
 using DeskBox.Controls.WidgetContents;
+using DeskBox.Platform;
 
 namespace DeskBox.Services;
 
@@ -43,6 +44,8 @@ public sealed partial class WidgetManager
                     .FirstOrDefault(contentWindow =>
                         contentWindow.WindowHandle == window.WindowHandle)
                     ?.CurrentContent as FileWidgetContentAdapter;
+                IntPtr handle = window.WindowHandle;
+                bool nativeWindow = handle != IntPtr.Zero && Win32Helper.IsWindow(handle);
                 return new DeskBoxWidgetHostDiagnostic(
                     index + 1,
                     window.Identity.WidgetKind,
@@ -54,7 +57,12 @@ public sealed partial class WidgetManager
                     fileSurface?.IsImportBusy == true,
                     fileSurface?.ImportBusyElapsedMilliseconds,
                     ToDiagnosticRect(window.AnimationBounds),
-                    ToDiagnosticRect(window.RestingAnimationBounds));
+                    ToDiagnosticRect(window.RestingAnimationBounds),
+                    InputSuppressed: window.IsTrayHideInputSuppressed,
+                    NativeVisible: nativeWindow && Win32Helper.IsWindowVisible(handle),
+                    DesktopOwned: nativeWindow && WidgetLayerService.IsWindowOwnedByDesktopIconLayer(handle),
+                    TopMost: nativeWindow && Win32Helper.IsWindowTopMost(handle),
+                    Cloaked: nativeWindow && Win32Helper.IsWindowCloaked(handle));
             })
             .ToArray();
 
@@ -73,7 +81,8 @@ public sealed partial class WidgetManager
                 queue.FoldedNoOpBatches,
                 queue.LastSource,
                 !string.IsNullOrWhiteSpace(queue.LastError)),
-            hosts);
+            hosts,
+            DesktopHostTopMost: WidgetLayerService.IsDesktopHostTopMost());
     }
 
     private static DeskBoxDiagnosticRect ToDiagnosticRect(Windows.Foundation.Rect bounds)

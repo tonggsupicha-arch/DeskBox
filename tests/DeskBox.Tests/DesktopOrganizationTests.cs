@@ -10,10 +10,22 @@ public sealed class DesktopOrganizationTests : IDisposable
 
     [Theory]
     [InlineData("report.pdf", DesktopOrganizationCategoryIds.Documents, DesktopOrganizationSubtypeIds.Pdf)]
+    [InlineData("invoice.ofd", DesktopOrganizationCategoryIds.Documents, DesktopOrganizationSubtypeIds.Pdf)]
+    [InlineData("draft.wps", DesktopOrganizationCategoryIds.Documents, DesktopOrganizationSubtypeIds.Word)]
+    [InlineData("config.json", DesktopOrganizationCategoryIds.Documents, DesktopOrganizationSubtypeIds.Text)]
+    [InlineData("ebook.epub", DesktopOrganizationCategoryIds.Documents, null)]
+    [InlineData("1.5.2虚拟视频优化.rp", DesktopOrganizationCategoryIds.Design, null)]
+    [InlineData("roadmap.xmind", DesktopOrganizationCategoryIds.Design, null)]
+    [InlineData("ui.fig", DesktopOrganizationCategoryIds.Design, null)]
+    [InlineData("poster.psd", DesktopOrganizationCategoryIds.Design, null)]
     [InlineData("photo.webp", DesktopOrganizationCategoryIds.Images, null)]
     [InlineData("movie.mp4", DesktopOrganizationCategoryIds.Media, DesktopOrganizationSubtypeIds.Video)]
     [InlineData("music.flac", DesktopOrganizationCategoryIds.Media, DesktopOrganizationSubtypeIds.Audio)]
     [InlineData("app.lnk", DesktopOrganizationCategoryIds.Shortcuts, null)]
+    [InlineData("AutoClaw.exe", DesktopOrganizationCategoryIds.Shortcuts, null)]
+    [InlineData("CPU-Z_2.09_Portable.exe", DesktopOrganizationCategoryIds.Shortcuts, null)]
+    [InlineData("WeChatSetup.exe", DesktopOrganizationCategoryIds.Packages, null)]
+    [InlineData("python-3.12.6-amd64.exe", DesktopOrganizationCategoryIds.Packages, null)]
     [InlineData("setup.msix", DesktopOrganizationCategoryIds.Packages, null)]
     [InlineData("unknown.xyz", DesktopOrganizationCategoryIds.Other, null)]
     public void Classifier_UsesStableTypeIds(
@@ -34,6 +46,18 @@ public sealed class DesktopOrganizationTests : IDisposable
             ".pdf",
             DesktopOrganizationClassifier.GetCategoryExtensions(
                 DesktopOrganizationCategoryIds.Documents));
+        Assert.Contains(
+            ".epub",
+            DesktopOrganizationClassifier.GetCategoryExtensions(
+                DesktopOrganizationCategoryIds.Documents));
+        Assert.Contains(
+            ".rp",
+            DesktopOrganizationClassifier.GetCategoryExtensions(
+                DesktopOrganizationCategoryIds.Design));
+        Assert.Contains(
+            ".psd",
+            DesktopOrganizationClassifier.GetCategoryExtensions(
+                DesktopOrganizationCategoryIds.Design));
         Assert.Contains(
             ".docx",
             DesktopOrganizationClassifier.GetSubtypeExtensions(
@@ -256,7 +280,7 @@ public sealed class DesktopOrganizationTests : IDisposable
     }
 
     [Fact]
-    public void Planner_ReusesRuleTargetAndLimitsNewWidgetsToFour()
+    public void Planner_ReusesRuleTargetAndLimitsNewWidgetsToCap()
     {
         Directory.CreateDirectory(_root);
         var existing = CreateWidget("Renamed", Path.Combine(_root, "existing"));
@@ -273,6 +297,7 @@ public sealed class DesktopOrganizationTests : IDisposable
         foreach (string category in new[]
                  {
                      DesktopOrganizationCategoryIds.Shortcuts,
+                     DesktopOrganizationCategoryIds.Design,
                      DesktopOrganizationCategoryIds.Images,
                      DesktopOrganizationCategoryIds.Media,
                      DesktopOrganizationCategoryIds.Packages,
@@ -300,8 +325,51 @@ public sealed class DesktopOrganizationTests : IDisposable
             !target.CreatesWidget &&
             target.TargetWidgetId == existing.Id &&
             target.Items.Count == 2);
-        Assert.True(plan.NewWidgetCount <= DesktopOrganizationPlanner.MaxNewWidgetCount);
+        Assert.Equal(DesktopOrganizationPlanner.MaxNewWidgetCount, plan.NewWidgetCount);
         Assert.Equal(items.Count, plan.EligibleItemCount);
+    }
+
+    [Fact]
+    public void Planner_KeepsSingleItemConcreteCategoriesSeparateWithinWidgetCap()
+    {
+        Directory.CreateDirectory(_root);
+        var classifier = new DesktopOrganizationClassifier();
+        DesktopOrganizationFileSnapshot ClassifySnapshot(string name)
+        {
+            var classified = classifier.Classify(name);
+            return Snapshot(name, classified.CategoryId, classified.SubtypeId);
+        }
+
+        var items = new List<DesktopOrganizationFileSnapshot>
+        {
+            ClassifySnapshot("Antigravity Tools.lnk"),
+            ClassifySnapshot("AutoClaw.exe"),
+            ClassifySnapshot("1.5.2虚拟视频优化.rp"),
+            ClassifySnapshot("1.5.4.rp"),
+            ClassifySnapshot("朱-注销冷静.rp"),
+            ClassifySnapshot("虚拟视频评分.rp"),
+            ClassifySnapshot("166200.jpg"),
+            ClassifySnapshot("当前报告.txt")
+        };
+        var scan = new DesktopOrganizationScanResult
+        {
+            DesktopPath = _root,
+            Items = items
+        };
+
+        DesktopOrganizationPlan plan = new DesktopOrganizationPlanner(new DesktopOrganizationRuleResolver())
+            .CreatePlan(scan, Path.Combine(_root, "storage"), [], []);
+
+        Assert.Equal(
+            [
+                DesktopOrganizationCategoryIds.Shortcuts,
+                DesktopOrganizationCategoryIds.Documents,
+                DesktopOrganizationCategoryIds.Design,
+                DesktopOrganizationCategoryIds.Images
+            ],
+            plan.Targets.Select(target => target.CategoryId).ToArray());
+        Assert.DoesNotContain(plan.Targets, target => target.CategoryId == DesktopOrganizationCategoryIds.Other);
+        Assert.Equal(8, plan.EligibleItemCount);
     }
 
     [Fact]
@@ -561,16 +629,19 @@ public sealed class DesktopOrganizationTests : IDisposable
     }
 
     [Fact]
-    public async Task Transaction_PersistsAllSourceCategoriesForMergedTarget()
+    public async Task Transaction_NewTargetPersistsOnlyPrimaryCategoryAndNeverAutoBindsOther()
     {
         string desktop = Directory.CreateDirectory(Path.Combine(_root, "merged-desktop")).FullName;
         string storage = Directory.CreateDirectory(Path.Combine(_root, "merged-storage")).FullName;
         string documentPath = Path.Combine(desktop, "report.pdf");
         string imagePath = Path.Combine(desktop, "photo.webp");
+        string designPath = Path.Combine(desktop, "proto.rp");
         File.WriteAllText(documentPath, "x");
         File.WriteAllText(imagePath, "x");
+        File.WriteAllText(designPath, "x");
         var documentInfo = new FileInfo(documentPath);
         var imageInfo = new FileInfo(imagePath);
+        var designInfo = new FileInfo(designPath);
 
         var plan = new DesktopOrganizationPlan
         {
@@ -578,6 +649,18 @@ public sealed class DesktopOrganizationTests : IDisposable
             StorageRootPath = storage,
             Targets =
             [
+                new DesktopOrganizationTargetPlan
+                {
+                    TargetWidgetId = "design-target",
+                    CategoryId = DesktopOrganizationCategoryIds.Design,
+                    SuggestedDisplayName = "Design",
+                    TargetDirectoryPath = Path.Combine(storage, "Design"),
+                    CreatesWidget = true,
+                    Items =
+                    [
+                        Snapshot("proto.rp", DesktopOrganizationCategoryIds.Design, null, designPath, designInfo.Length, designInfo.LastWriteTimeUtc)
+                    ]
+                },
                 new DesktopOrganizationTargetPlan
                 {
                     TargetWidgetId = "merged-target",
@@ -599,9 +682,8 @@ public sealed class DesktopOrganizationTests : IDisposable
         await transaction.ExecuteAsync(plan);
 
         DesktopOrganizationRule rule = Assert.Single(settings.Settings.DesktopOrganizationRules);
-        Assert.Equal(
-            [DesktopOrganizationCategoryIds.Documents, DesktopOrganizationCategoryIds.Images],
-            rule.CategoryIds);
+        Assert.Equal("design-target", rule.TargetWidgetId);
+        Assert.Equal([DesktopOrganizationCategoryIds.Design], rule.CategoryIds);
     }
 
     [Fact]
@@ -705,7 +787,7 @@ public sealed class DesktopOrganizationTests : IDisposable
 
         await settings.SaveAsync();
 
-        Assert.NotEmpty(settings.Settings.Widgets[0].MappedFolderPath);
+        Assert.False(string.IsNullOrEmpty(settings.Settings.Widgets[0].MappedFolderPath));
         Assert.True(settings.Settings.DesktopAutoOrganizationEnabled);
         Assert.True(settings.Settings.DesktopOrganizationRules[0].IsEnabled);
     }
@@ -1094,6 +1176,578 @@ public sealed class DesktopOrganizationTests : IDisposable
             File.Exists(Path.Combine(desktopPath, "first (2).txt")),
             "the retry must never duplicate the restored item");
         Assert.Single(Directory.GetFiles(desktopPath, "first*.txt"));
+    }
+
+    [Fact]
+    public async Task Undo_PersistsRestoredFlagsToHistoryStoreAcrossReload()
+    {
+        string root = Directory.CreateDirectory(Path.Combine(_root, "undo-persist")).FullName;
+        string desktopPath = Directory.CreateDirectory(Path.Combine(root, "desktop")).FullName;
+        string widgetPath = Directory.CreateDirectory(Path.Combine(root, "widget")).FullName;
+        string settingsDir = Path.Combine(root, "settings");
+        string movedFile = Path.Combine(widgetPath, "note.txt");
+        File.WriteAllText(movedFile, "hello");
+
+        var settings = new SettingsService(settingsDir);
+        await settings.LoadAsync();
+        var entry = new OrganizationHistoryEntry
+        {
+            Id = "persist-undo-entry",
+            ActionType = OrganizationActionType.MoveBackToDesktop,
+            CanUndo = true,
+            Items =
+            [
+                new OrganizationHistoryItem
+                {
+                    Name = "note.txt",
+                    SourcePath = Path.Combine(desktopPath, "note.txt"),
+                    DestinationPath = movedFile,
+                    DestinationIdentity = FileService.CaptureUndoReceiptIdentity(movedFile)
+                }
+            ]
+        };
+        settings.OrganizationHistory.Entries.Add(entry);
+        await settings.OrganizationHistory.SaveCheckedAsync();
+
+        var organizer = TestOrganizerServices.Create(settings, new FileService(), () => desktopPath);
+        await organizer.UndoAsync(entry.Id);
+
+        var reloaded = new SettingsService(settingsDir);
+        await reloaded.LoadAsync();
+        OrganizationHistoryEntry reloadedEntry = Assert.Single(reloaded.OrganizationHistory.Entries);
+        Assert.True(reloadedEntry.IsUndone);
+        OrganizationHistoryItem reloadedItem = Assert.Single(reloadedEntry.Items);
+        Assert.True(reloadedItem.IsRestored);
+        Assert.Equal(Path.Combine(desktopPath, "note.txt"), reloadedItem.RestoredPath);
+    }
+
+    [Fact]
+    public async Task RecoverPendingAsync_RestoresShortcutInterruptedDuringAtomicRebase()
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(_root, "lnk-recovery-desktop")).FullName;
+        string target = Directory.CreateDirectory(Path.Combine(_root, "lnk-recovery-target")).FullName;
+        string sourcePath = Path.Combine(desktop, "App.lnk");
+        string destinationPath = Path.Combine(target, "App.lnk");
+        string orphanTempPath = destinationPath + ".orphan.deskbox-tmp";
+
+        byte[] initialBytes = new byte[96];
+        BitConverter.GetBytes(0x0000004Cu).CopyTo(initialBytes, 0);
+        File.WriteAllBytes(destinationPath, initialBytes);
+
+        var settings = new SettingsService(Path.Combine(_root, "lnk-recovery-settings"));
+        WidgetConfig temporaryWidget = CreateWidget("Shortcuts", target);
+        temporaryWidget.Id = "temp-shortcuts";
+        settings.Settings.Widgets.Add(temporaryWidget);
+
+        var item = new DesktopOrganizationRecoveryItem
+        {
+            SourcePath = sourcePath,
+            DestinationPath = destinationPath,
+            TargetWidgetId = "temp-shortcuts",
+            Completed = true,
+            ShortcutRebaseInProgress = true,
+            Size = initialBytes.Length,
+            LastWriteTimeUtc = File.GetLastWriteTimeUtc(destinationPath)
+        };
+        DesktopOrganizationTransaction.RecordDestinationIdentity(item, destinationPath);
+
+        // Simulate atomic File.Replace completing right before a crash: the .lnk
+        // now has a new file index, updated length, and updated timestamp, plus
+        // an orphaned .deskbox-tmp sibling.
+        string replacementTemp = destinationPath + ".commit.deskbox-tmp";
+        byte[] rebasedBytes = new byte[128];
+        BitConverter.GetBytes(0x0000004Cu).CopyTo(rebasedBytes, 0);
+        File.WriteAllBytes(replacementTemp, rebasedBytes);
+        File.Replace(replacementTemp, destinationPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+        File.SetLastWriteTimeUtc(destinationPath, item.LastWriteTimeUtc!.Value.AddMinutes(5));
+        File.WriteAllBytes(orphanTempPath, [1, 2, 3]);
+
+        var store = new DesktopOrganizationRecoveryStore(Path.Combine(_root, "lnk-recovery.json"));
+        await store.SaveAsync(new DesktopOrganizationRecoveryJournal
+        {
+            TransactionId = "lnk-tx",
+            CreatedWidgetIds = ["temp-shortcuts"],
+            Items = [item]
+        });
+
+        int restored = await new DesktopOrganizationTransaction(settings, new FileService(), store)
+            .RecoverPendingAsync();
+
+        Assert.Equal(1, restored);
+        Assert.True(File.Exists(sourcePath));
+        Assert.False(File.Exists(destinationPath));
+        Assert.False(File.Exists(orphanTempPath));
+        Assert.False(store.HasPendingJournal);
+        Assert.DoesNotContain(settings.Settings.Widgets, widget => widget.Id == "temp-shortcuts");
+    }
+
+    [Fact]
+    public async Task Transaction_SkipsAutoRuleBindingForCustomBoxesAndDuplicateEnabledCategoryRules()
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(_root, "desktop-rules")).FullName;
+        string storage = Directory.CreateDirectory(Path.Combine(_root, "storage-rules")).FullName;
+        string existingDocWidgetPath = Directory.CreateDirectory(Path.Combine(storage, "ExistingDocs")).FullName;
+        string customFile = Path.Combine(desktop, "one.pdf");
+        string regularImg = Path.Combine(desktop, "two.png");
+        File.WriteAllText(customFile, "one");
+        File.WriteAllText(regularImg, "two");
+
+        var settings = new SettingsService(Path.Combine(_root, "settings-rules"));
+        WidgetConfig existingDocsWidget = CreateWidget("Existing Docs", existingDocWidgetPath);
+        settings.Settings.Widgets.Add(existingDocsWidget);
+        settings.Settings.DesktopOrganizationRules.Add(new DesktopOrganizationRule
+        {
+            CategoryIds = [DesktopOrganizationCategoryIds.Images],
+            TargetWidgetId = existingDocsWidget.Id,
+            IsEnabled = true
+        });
+
+        var plan = new DesktopOrganizationPlan
+        {
+            DesktopPath = desktop,
+            StorageRootPath = storage,
+            Targets =
+            [
+                new DesktopOrganizationTargetPlan
+                {
+                    SourceBucketId = "custom-renamed",
+                    CategoryId = DesktopOrganizationCategoryIds.Documents,
+                    TargetWidgetId = "custom-renamed",
+                    SuggestedDisplayName = "My Custom Box",
+                    TargetDirectoryPath = Path.Combine(storage, "My Custom Box"),
+                    CreatesWidget = true,
+                    AutoBindCategoryRule = false,
+                    Items = [Snapshot("one.pdf", DesktopOrganizationCategoryIds.Documents, DesktopOrganizationSubtypeIds.Pdf, customFile, 3)]
+                },
+                new DesktopOrganizationTargetPlan
+                {
+                    SourceBucketId = "images",
+                    CategoryId = DesktopOrganizationCategoryIds.Images,
+                    TargetWidgetId = "images-new",
+                    SuggestedDisplayName = "Images",
+                    TargetDirectoryPath = Path.Combine(storage, "Images"),
+                    CreatesWidget = true,
+                    AutoBindCategoryRule = true,
+                    Items = [Snapshot("two.png", DesktopOrganizationCategoryIds.Images, null, regularImg, 3)]
+                }
+            ]
+        };
+
+        var transaction = new DesktopOrganizationTransaction(settings, new FileService());
+        await transaction.ExecuteAsync(plan);
+
+        Assert.DoesNotContain(settings.Settings.DesktopOrganizationRules,
+            r => r.CategoryIds.Contains(DesktopOrganizationCategoryIds.Documents, StringComparer.Ordinal));
+        DesktopOrganizationRule imgRule = Assert.Single(settings.Settings.DesktopOrganizationRules,
+            r => r.CategoryIds.Contains(DesktopOrganizationCategoryIds.Images, StringComparer.Ordinal));
+        Assert.Equal(existingDocsWidget.Id, imgRule.TargetWidgetId);
+    }
+
+    [Fact]
+    public async Task Scanner_CanceledTokenThrowsOperationCanceledExceptionDuringScan()
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(_root, "desktop-cancel")).FullName;
+        string folder = Directory.CreateDirectory(Path.Combine(desktop, "nested")).FullName;
+        File.WriteAllText(Path.Combine(folder, "child.txt"), "hello");
+
+        var scanner = new DesktopOrganizationScanner(
+            new DesktopOrganizationClassifier(),
+            () => desktop,
+            () => string.Empty);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => scanner.ScanAsync(cancellationToken: cts.Token));
+    }
+
+    [Fact]
+    public void Planner_EnforcesCombinedQuickBatchLimitAcrossPersonalAndPublicWhileHonoringOptIns()
+    {
+        string storage = Path.Combine(_root, "storage-batch");
+        var allItems = new List<DesktopOrganizationFileSnapshot>();
+        string? optedInExtraPath = null;
+
+        for (int i = 0; i < DesktopOrganizationScanner.QuickBatchItemLimit; i++)
+        {
+            bool isPublic = i >= 120;
+            allItems.Add(Snapshot(
+                $"item-{i:D3}.txt",
+                DesktopOrganizationCategoryIds.Documents,
+                DesktopOrganizationSubtypeIds.Text,
+                Path.Combine(_root, isPublic ? "pub" : "per", $"item-{i:D3}.txt")) with
+            {
+                SourceScope = isPublic ? DesktopOrganizationSourceScope.Public : DesktopOrganizationSourceScope.Personal
+            });
+        }
+
+        optedInExtraPath = Path.Combine(_root, "pub", "opted-in-extra.txt");
+        allItems.Add(Snapshot(
+            "opted-in-extra.txt",
+            DesktopOrganizationCategoryIds.Documents,
+            DesktopOrganizationSubtypeIds.Text,
+            optedInExtraPath) with
+        {
+            SourceScope = DesktopOrganizationSourceScope.Public
+        });
+
+        string regularOverflowPath = Path.Combine(_root, "pub", "overflow.txt");
+        allItems.Add(Snapshot(
+            "overflow.txt",
+            DesktopOrganizationCategoryIds.Documents,
+            DesktopOrganizationSubtypeIds.Text,
+            regularOverflowPath) with
+        {
+            SourceScope = DesktopOrganizationSourceScope.Public
+        });
+
+        var scan = new DesktopOrganizationScanResult
+        {
+            DesktopPath = Path.Combine(_root, "per"),
+            PublicDesktopPath = Path.Combine(_root, "pub"),
+            Items = allItems
+        };
+
+        var plan = new DesktopOrganizationPlanner(new DesktopOrganizationRuleResolver()).CreatePlan(
+            scan,
+            storage,
+            [],
+            [],
+            _ => "Documents",
+            includePersonalDesktop: true,
+            includePublicDesktop: true,
+            optedInSourcePaths: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { optedInExtraPath });
+
+        var organizedPaths = plan.Targets.SelectMany(t => t.Items).Select(i => i.SourcePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.Contains(optedInExtraPath, organizedPaths);
+        Assert.DoesNotContain(regularOverflowPath, organizedPaths);
+        Assert.Contains(plan.ExcludedItems, i =>
+            string.Equals(i.SourcePath, regularOverflowPath, StringComparison.OrdinalIgnoreCase) &&
+            i.ExclusionReason == DesktopOrganizationExclusionReason.BatchLimit);
+    }
+
+    [Theory]
+    [InlineData("CON", "_CON")]
+    [InlineData("aux.txt", "_aux.txt")]
+    [InlineData("nul", "_nul")]
+    [InlineData("a/b:c*?", "a_b_c__")]
+    [InlineData("...", DesktopOrganizationCategoryIds.Other)]
+    public void Planner_SanitizeFolderNameHandlesReservedDeviceNamesSlashesAndDots(string raw, string expected)
+    {
+        Assert.Equal(expected, DesktopOrganizationPlanner.SanitizeFolderName(raw));
+    }
+
+    [Fact]
+    public async Task Planner_ReusesExistingOtherWidgetAcrossSubsequentOrganizations()
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(_root, "other-desktop")).FullName;
+        string storage = Directory.CreateDirectory(Path.Combine(_root, "other-storage")).FullName;
+        var settings = new SettingsService(Path.Combine(_root, "other-settings"));
+        var fileService = new FileService();
+        var scanner = new DesktopOrganizationScanner(
+            new DesktopOrganizationClassifier(),
+            () => desktop,
+            () => string.Empty);
+        var planner = new DesktopOrganizationPlanner(new DesktopOrganizationRuleResolver());
+        static string LocalizeCategory(string id) => id == DesktopOrganizationCategoryIds.Other ? "其他" : id;
+
+        string firstFile = Path.Combine(desktop, "model-1.3dm");
+        File.WriteAllText(firstFile, "first");
+        DesktopOrganizationPlan firstPlan = planner.CreatePlan(
+            await scanner.ScanAsync(),
+            storage,
+            settings.Settings.Widgets,
+            settings.Settings.DesktopOrganizationRules,
+            LocalizeCategory);
+        DesktopOrganizationExecutionResult firstResult =
+            await new DesktopOrganizationTransaction(settings, fileService).ExecuteAsync(firstPlan);
+
+        WidgetConfig otherWidget = Assert.Single(firstResult.CreatedWidgets);
+        Assert.Empty(settings.Settings.DesktopOrganizationRules);
+        Assert.Equal(Path.Combine(storage, "其他"), otherWidget.MappedFolderPath);
+
+        string secondFile = Path.Combine(desktop, "model-2.3dm");
+        File.WriteAllText(secondFile, "second");
+        DesktopOrganizationPlan secondPlan = planner.CreatePlan(
+            await scanner.ScanAsync(),
+            storage,
+            settings.Settings.Widgets,
+            settings.Settings.DesktopOrganizationRules,
+            LocalizeCategory);
+
+        DesktopOrganizationTargetPlan secondTarget = Assert.Single(secondPlan.Targets);
+        Assert.False(secondTarget.CreatesWidget);
+        Assert.Equal(0, secondPlan.NewWidgetCount);
+        Assert.Equal(otherWidget.Id, secondTarget.TargetWidgetId);
+        Assert.Equal(Path.Combine(storage, "其他"), secondTarget.TargetDirectoryPath);
+
+        DesktopOrganizationExecutionResult secondResult =
+            await new DesktopOrganizationTransaction(settings, fileService).ExecuteAsync(secondPlan);
+        Assert.Empty(secondResult.CreatedWidgets);
+        Assert.True(File.Exists(Path.Combine(storage, "其他", "model-1.3dm")));
+        Assert.True(File.Exists(Path.Combine(storage, "其他", "model-2.3dm")));
+        Assert.False(Directory.Exists(Path.Combine(storage, "其他 (2)")));
+    }
+
+    [Fact]
+    public async Task Planner_ReusesPausedRuleTargetWithoutReEnablingBackgroundRule()
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(_root, "paused-desktop")).FullName;
+        string storage = Directory.CreateDirectory(Path.Combine(_root, "paused-storage")).FullName;
+        string docsFolder = Directory.CreateDirectory(Path.Combine(storage, "文档")).FullName;
+        var settings = new SettingsService(Path.Combine(_root, "paused-settings"));
+        WidgetConfig existingDocsWidget = CreateWidget("工作资料", docsFolder);
+        settings.Settings.Widgets.Add(existingDocsWidget);
+        settings.Settings.DesktopOrganizationRules.Add(new DesktopOrganizationRule
+        {
+            TargetWidgetId = existingDocsWidget.Id,
+            CategoryIds = [DesktopOrganizationCategoryIds.Documents],
+            ExcludedExtensions = [".ini"],
+            IsEnabled = false
+        });
+
+        string pdfPath = Path.Combine(desktop, "spec.pdf");
+        string iniPath = Path.Combine(desktop, "local.ini");
+        File.WriteAllText(pdfPath, "pdf");
+        File.WriteAllText(iniPath, "ini");
+
+        var scanner = new DesktopOrganizationScanner(
+            new DesktopOrganizationClassifier(),
+            () => desktop,
+            () => string.Empty);
+        var planner = new DesktopOrganizationPlanner(new DesktopOrganizationRuleResolver());
+        DesktopOrganizationPlan plan = planner.CreatePlan(
+            await scanner.ScanAsync(),
+            storage,
+            settings.Settings.Widgets,
+            settings.Settings.DesktopOrganizationRules,
+            id => id == DesktopOrganizationCategoryIds.Documents ? "文档" : id);
+
+        DesktopOrganizationTargetPlan reusedTarget = Assert.Single(
+            plan.Targets,
+            t => t.TargetWidgetId == existingDocsWidget.Id);
+        Assert.False(reusedTarget.CreatesWidget);
+        Assert.Equal("spec.pdf", Assert.Single(reusedTarget.Items).Name);
+        Assert.DoesNotContain(reusedTarget.Items, i => i.Name == "local.ini");
+
+        await new DesktopOrganizationTransaction(settings, new FileService()).ExecuteAsync(plan);
+        Assert.True(File.Exists(Path.Combine(docsFolder, "spec.pdf")));
+        Assert.False(settings.Settings.DesktopOrganizationRules.Single(
+            r => r.TargetWidgetId == existingDocsWidget.Id).IsEnabled);
+    }
+
+    [Fact]
+    public void Planner_ReusesUnconfiguredMatchingFileWidgetAndRespectsNarrowPositiveRules()
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(_root, "implicit-desktop")).FullName;
+        string storage = Directory.CreateDirectory(Path.Combine(_root, "implicit-storage")).FullName;
+        string managedDocsFolder = Directory.CreateDirectory(Path.Combine(storage, "工作文档")).FullName;
+        string externalDocsFolder = Directory.CreateDirectory(Path.Combine(_root, "external-docs")).FullName;
+        string pdfOnlyFolder = Directory.CreateDirectory(Path.Combine(storage, "图片")).FullName;
+
+        // Widget inside managed storage root with renamed display name is eligible for implicit reuse.
+        WidgetConfig managedDocsWidget = CreateWidget("文档", managedDocsFolder);
+        managedDocsWidget.FollowsDefaultStoragePath = false;
+
+        // Widget outside managed storage root must NEVER be implicitly reused by display name alone.
+        WidgetConfig externalDocsWidget = CreateWidget("图片", externalDocsFolder);
+        externalDocsWidget.FollowsDefaultStoragePath = false;
+
+        // A widget mapped to <storage>\图片 that explicitly owns a narrow positive rule
+        // (only .svg) must not be hijacked as a catch-all Images bucket for .png.
+        WidgetConfig narrowSvgWidget = CreateWidget("SVG 素材", pdfOnlyFolder);
+        var narrowRule = new DesktopOrganizationRule
+        {
+            TargetWidgetId = narrowSvgWidget.Id,
+            Extensions = [".svg"],
+            IsEnabled = true
+        };
+
+        var scan = new DesktopOrganizationScanResult
+        {
+            DesktopPath = desktop,
+            Items =
+            [
+                Snapshot("notes.docx", DesktopOrganizationCategoryIds.Documents, DesktopOrganizationSubtypeIds.Word, Path.Combine(desktop, "notes.docx")),
+                Snapshot("photo.png", DesktopOrganizationCategoryIds.Images, null, Path.Combine(desktop, "photo.png"))
+            ]
+        };
+
+        DesktopOrganizationPlan plan = new DesktopOrganizationPlanner(new DesktopOrganizationRuleResolver())
+            .CreatePlan(
+                scan,
+                storage,
+                [managedDocsWidget, externalDocsWidget, narrowSvgWidget],
+                [narrowRule],
+                id => id switch
+                {
+                    DesktopOrganizationCategoryIds.Documents => "文档",
+                    DesktopOrganizationCategoryIds.Images => "图片",
+                    _ => id
+                });
+
+        DesktopOrganizationTargetPlan docsTarget = Assert.Single(
+            plan.Targets,
+            t => t.TargetWidgetId == managedDocsWidget.Id);
+        Assert.False(docsTarget.CreatesWidget);
+        Assert.Equal(managedDocsFolder, docsTarget.TargetDirectoryPath);
+
+        Assert.DoesNotContain(plan.Targets, t => t.TargetWidgetId == externalDocsWidget.Id);
+        DesktopOrganizationTargetPlan imagesTarget = Assert.Single(
+            plan.Targets,
+            t => t.CategoryId == DesktopOrganizationCategoryIds.Images);
+        Assert.True(imagesTarget.CreatesWidget);
+        Assert.Equal(Path.Combine(storage, "图片 (2)"), imagesTarget.TargetDirectoryPath);
+    }
+
+    [Fact]
+    public async Task UndoAsync_DeletesNewlyCreatedEmptyDirectory_ButPreservesPreExistingEmptyDirectory()
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(_root, "undo-dir-desktop")).FullName;
+        string storage = Directory.CreateDirectory(Path.Combine(_root, "undo-dir-storage")).FullName;
+        string preExistingEmptyDocs = Directory.CreateDirectory(Path.Combine(storage, "文档")).FullName;
+
+        string docFile = Path.Combine(desktop, "brief.pdf");
+        string imgFile = Path.Combine(desktop, "shot.png");
+        File.WriteAllText(docFile, "doc");
+        File.WriteAllText(imgFile, "png");
+
+        var settings = new SettingsService(Path.Combine(_root, "undo-dir-settings"));
+        var fileService = new FileService();
+        var scanner = new DesktopOrganizationScanner(
+            new DesktopOrganizationClassifier(),
+            () => desktop,
+            () => string.Empty);
+        var planner = new DesktopOrganizationPlanner(new DesktopOrganizationRuleResolver());
+
+        DesktopOrganizationPlan plan = planner.CreatePlan(
+            await scanner.ScanAsync(),
+            storage,
+            settings.Settings.Widgets,
+            settings.Settings.DesktopOrganizationRules,
+            id => id switch
+            {
+                DesktopOrganizationCategoryIds.Documents => "文档",
+                DesktopOrganizationCategoryIds.Images => "图片",
+                _ => id
+            });
+
+        DesktopOrganizationExecutionResult result =
+            await new DesktopOrganizationTransaction(settings, fileService).ExecuteAsync(plan);
+
+        string newlyCreatedImagesDir = Path.Combine(storage, "图片");
+        Assert.True(Directory.Exists(preExistingEmptyDocs));
+        Assert.True(Directory.Exists(newlyCreatedImagesDir));
+        Assert.False(result.History.Targets.Single(t => t.DirectoryPath == preExistingEmptyDocs).DirectoryWasCreated);
+        Assert.True(result.History.Targets.Single(t => t.DirectoryPath == newlyCreatedImagesDir).DirectoryWasCreated);
+
+        await TestOrganizerServices.Create(settings, fileService, () => desktop)
+            .UndoAsync(result.History.Id);
+
+        OrganizationHistoryTarget docsTarget = result.History.Targets.Single(t => t.DirectoryPath == preExistingEmptyDocs);
+        OrganizationHistoryTarget imagesTarget = result.History.Targets.Single(t => t.DirectoryPath == newlyCreatedImagesDir);
+        Assert.False(DesktopOrganizationCoordinator.TryDeleteCreatedTargetDirectoryIfEmpty(docsTarget));
+        Assert.True(DesktopOrganizationCoordinator.TryDeleteCreatedTargetDirectoryIfEmpty(imagesTarget));
+
+        Assert.True(File.Exists(docFile));
+        Assert.True(File.Exists(imgFile));
+        Assert.True(Directory.Exists(preExistingEmptyDocs));
+        Assert.False(Directory.Exists(newlyCreatedImagesDir));
+    }
+
+    [Fact]
+    public async Task Planner_ReusesExistingUnattachedCategoryDirectoryInsteadOfAppendingSuffix()
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(_root, "orphan-desktop")).FullName;
+        string storage = Directory.CreateDirectory(Path.Combine(_root, "orphan-storage")).FullName;
+        string existingDocsDir = Directory.CreateDirectory(Path.Combine(storage, "文档")).FullName;
+        string preExistingDoc = Path.Combine(existingDocsDir, "report.pdf");
+        File.WriteAllText(preExistingDoc, "existing-in-folder");
+
+        string collidingDesktopDoc = Path.Combine(desktop, "report.pdf");
+        string freshDesktopDoc = Path.Combine(desktop, "summary.pptx");
+        File.WriteAllText(collidingDesktopDoc, "new-from-desktop");
+        File.WriteAllText(freshDesktopDoc, "slides");
+
+        var settings = new SettingsService(Path.Combine(_root, "orphan-settings"));
+        var fileService = new FileService();
+        var scanner = new DesktopOrganizationScanner(
+            new DesktopOrganizationClassifier(),
+            () => desktop,
+            () => string.Empty);
+        var planner = new DesktopOrganizationPlanner(new DesktopOrganizationRuleResolver());
+
+        DesktopOrganizationPlan plan = planner.CreatePlan(
+            await scanner.ScanAsync(),
+            storage,
+            settings.Settings.Widgets,
+            settings.Settings.DesktopOrganizationRules,
+            id => id == DesktopOrganizationCategoryIds.Documents ? "文档" : id);
+
+        DesktopOrganizationTargetPlan target = Assert.Single(plan.Targets);
+        Assert.True(target.CreatesWidget);
+        Assert.Equal(existingDocsDir, target.TargetDirectoryPath);
+        Assert.False(Directory.Exists(Path.Combine(storage, "文档 (2)")));
+
+        DesktopOrganizationExecutionResult result =
+            await new DesktopOrganizationTransaction(settings, fileService).ExecuteAsync(plan);
+
+        Assert.False(Directory.Exists(Path.Combine(storage, "文档 (2)")));
+        Assert.Equal("existing-in-folder", File.ReadAllText(preExistingDoc));
+        Assert.Equal("new-from-desktop", File.ReadAllText(Path.Combine(existingDocsDir, "report (2).pdf")));
+        Assert.Equal("slides", File.ReadAllText(Path.Combine(existingDocsDir, "summary.pptx")));
+
+        await TestOrganizerServices.Create(settings, fileService, () => desktop)
+            .UndoAsync(result.History.Id);
+
+        Assert.Equal("existing-in-folder", File.ReadAllText(preExistingDoc));
+        Assert.Equal("new-from-desktop", File.ReadAllText(collidingDesktopDoc));
+        Assert.Equal("slides", File.ReadAllText(freshDesktopDoc));
+    }
+
+    [Fact]
+    public void Planner_AppendsSuffixWhenCategoryDirectoryIsOwnedByDisabledWidgetOrBlockedByFile()
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(_root, "blocked-desktop")).FullName;
+        string storage = Directory.CreateDirectory(Path.Combine(_root, "blocked-storage")).FullName;
+        string disabledWidgetDir = Directory.CreateDirectory(Path.Combine(storage, "文档")).FullName;
+        File.WriteAllText(Path.Combine(storage, "图片"), "blocking-file");
+
+        WidgetConfig disabledWidget = CreateWidget("文档", disabledWidgetDir);
+        disabledWidget.IsDisabled = true;
+
+        var scan = new DesktopOrganizationScanResult
+        {
+            DesktopPath = desktop,
+            Items =
+            [
+                Snapshot("a.pdf", DesktopOrganizationCategoryIds.Documents, DesktopOrganizationSubtypeIds.Pdf, Path.Combine(desktop, "a.pdf")),
+                Snapshot("b.png", DesktopOrganizationCategoryIds.Images, null, Path.Combine(desktop, "b.png"))
+            ]
+        };
+
+        DesktopOrganizationPlan plan = new DesktopOrganizationPlanner(new DesktopOrganizationRuleResolver())
+            .CreatePlan(
+                scan,
+                storage,
+                [disabledWidget],
+                [],
+                id => id switch
+                {
+                    DesktopOrganizationCategoryIds.Documents => "文档",
+                    DesktopOrganizationCategoryIds.Images => "图片",
+                    _ => id
+                });
+
+        Assert.Contains(plan.Targets, t =>
+            t.CategoryId == DesktopOrganizationCategoryIds.Documents &&
+            t.CreatesWidget &&
+            t.TargetDirectoryPath == Path.Combine(storage, "文档 (2)"));
+        Assert.Contains(plan.Targets, t =>
+            t.CategoryId == DesktopOrganizationCategoryIds.Images &&
+            t.CreatesWidget &&
+            t.TargetDirectoryPath == Path.Combine(storage, "图片 (2)"));
     }
 
     private DesktopOrganizationFileSnapshot Snapshot(

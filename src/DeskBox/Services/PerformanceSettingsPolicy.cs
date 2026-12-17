@@ -14,7 +14,8 @@ public readonly record struct EffectivePerformanceSettings(
     int VisibleIdleCacheCleanupDelaySeconds,
     int TransientWindowReleaseDelaySeconds,
     string CacheBudget,
-    string HiddenCacheCleanupScope)
+    string HiddenCacheCleanupScope,
+    bool KeepCapsuleContentWarm = false)
 {
     public bool AllowContinuousDecorativeAnimations =>
         AllowTextMarqueeAnimations ||
@@ -30,9 +31,6 @@ public readonly record struct EffectivePerformanceSettings(
 /// </summary>
 public static class PerformanceSettingsPolicy
 {
-    // Canonical option values live in Contracts (batch 50) so the
-    // performance editor can build its binding surface without referencing
-    // this adapter-side policy; these historical constants stay as aliases.
     public const string ModeBestVisual = "BestVisual";
     public const string ModeBalanced = PerformanceOptionKinds.ModeBalanced;
     public const string ModeResourceSaver = PerformanceOptionKinds.ModeResourceSaver;
@@ -59,7 +57,8 @@ public static class PerformanceSettingsPolicy
     public const string HiddenCacheCleanupScopeAllRecreatable =
         PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable;
 
-    public const int CleanupNever = -1;
+    public const int CleanupNever = PerformanceOptionKinds.CleanupOff;
+    public const int CleanupAfter10Seconds = PerformanceOptionKinds.CleanupAfter10Seconds;
     public const int CleanupAfter30Seconds = PerformanceOptionKinds.CleanupAfter30Seconds;
     public const int CleanupAfter1Minute = PerformanceOptionKinds.CleanupAfter1Minute;
     public const int CleanupAfter2Minutes = PerformanceOptionKinds.CleanupAfter2Minutes;
@@ -69,12 +68,13 @@ public static class PerformanceSettingsPolicy
 
     public const string DefaultMode = ModeResourceSaver;
     public const int DefaultHiddenCacheCleanupDelaySeconds = CleanupAfter30Seconds;
-    public const int DefaultVisibleIdleCacheCleanupDelaySeconds = CleanupAfter5Minutes;
+    public const int DefaultVisibleIdleCacheCleanupDelaySeconds = CleanupAfter15Minutes;
     public const int DefaultTransientWindowReleaseDelaySeconds = CleanupAfter2Minutes;
     public const string DefaultCacheBudget = CacheBudgetSmall;
     public const string DefaultHiddenCacheCleanupScope =
         HiddenCacheCleanupScopeAllRecreatable;
     public const bool DefaultIdleWorkingSetTrimEnabled = true;
+    public const int DefaultIdleWorkingSetTrimDelaySeconds = CleanupAfter10Seconds;
     public const bool DefaultImmediateHiddenWorkingSetTrimEnabled = true;
     public const bool DefaultQuiescenceWorkingSetTrimEnabled = true;
     public const bool DefaultContinuousDecorativeAnimationsEnabled = true;
@@ -82,12 +82,36 @@ public static class PerformanceSettingsPolicy
     public const bool DefaultVinylRotationAnimationsEnabled = true;
     public const bool DefaultGlanceImageAutoRotationEnabled = true;
     public const bool DefaultCompactAmbientAnimationsEnabled = true;
+    public const bool DefaultKeepCapsuleContentWarm = true;
 
-    // The string option normalizers live in Contracts (single source) so the
-    // performance editor compares canonical values exactly like the legacy
-    // shell setters did; the numeric delay normalizers stay here because
-    // they encode the hidden CleanupNever sentinel and the settings-load
-    // migration path.
+    private static readonly EffectivePerformanceSettings s_resourceSaverPreset = new(
+        ModeResourceSaver,
+        CleanupAfter30Seconds,
+        CleanupAfter1Minute,
+        DefaultTextMarqueeAnimationsEnabled,
+        DefaultVinylRotationAnimationsEnabled,
+        DefaultGlanceImageAutoRotationEnabled,
+        DefaultCompactAmbientAnimationsEnabled,
+        DefaultVisibleIdleCacheCleanupDelaySeconds,
+        CleanupAfter2Minutes,
+        CacheBudgetSmall,
+        HiddenCacheCleanupScopeAllRecreatable,
+        KeepCapsuleContentWarm: true);
+
+    private static readonly EffectivePerformanceSettings s_balancedPreset = new(
+        ModeBalanced,
+        CleanupAfter30Seconds,
+        CleanupAfter5Minutes,
+        DefaultTextMarqueeAnimationsEnabled,
+        DefaultVinylRotationAnimationsEnabled,
+        DefaultGlanceImageAutoRotationEnabled,
+        DefaultCompactAmbientAnimationsEnabled,
+        CleanupAfter10Minutes,
+        CleanupAfter10Minutes,
+        CacheBudgetBalanced,
+        HiddenCacheCleanupScopeWarm,
+        KeepCapsuleContentWarm: true);
+
     public static string NormalizeMode(string? mode) =>
         PerformanceOptionKinds.NormalizeMode(mode);
 
@@ -103,8 +127,42 @@ public static class PerformanceSettingsPolicy
         return NormalizeCacheBudget(cacheBudget) switch
         {
             CacheBudgetSmall => 1,
-            CacheBudgetLarge => 2,
-            _ => 1
+            CacheBudgetLarge => 3,
+            _ => 2
+        };
+    }
+
+    /// <summary>
+    /// Tier-1 residency capacity for inactive group member adapters
+    /// (Adapter + ViewModel + directory watcher, without requiring a live XAML
+    /// visual tree). Retaining all members of a group (up to 7 inactive + 1
+    /// active = 8 max) eliminates <c>source=fresh</c> disk re-enumeration when
+    /// cycling 3–8 tabs even under the Small cache budget.
+    /// </summary>
+    internal static int ResolveInactiveGroupAdapterResidencyCapacity() =>
+        Math.Max(1, WidgetGroupSettings.MaximumMemberCount - 1);
+
+    /// <summary>
+    /// Tier-2 residency capacity for materialized XAML leaf views among
+    /// inactive group members while the group host window is visible and
+    /// expanded. Hardware-accelerated desktops keep at least 2 inactive tabs
+    /// hot under Small (covering standard 3-tab groups with 0 ms visual swap),
+    /// while software/RDP sessions cap off-screen visual trees to 1.
+    /// </summary>
+    internal static int ResolveVisibleExpandedGroupMaterializedViewCapacity(
+        string? cacheBudget,
+        bool isSoftwareOrRemoteSession)
+    {
+        if (isSoftwareOrRemoteSession)
+        {
+            return 1;
+        }
+
+        return NormalizeCacheBudget(cacheBudget) switch
+        {
+            CacheBudgetSmall => 2,
+            CacheBudgetLarge => 4,
+            _ => 3
         };
     }
 
@@ -118,18 +176,34 @@ public static class PerformanceSettingsPolicy
                 ? delaySeconds
                 : DefaultHiddenCacheCleanupDelaySeconds;
 
+    /// <summary>
+    /// Visible-idle cache cleanup accepts the shared delay list plus
+    /// <see cref="CleanupNever"/>, which the settings page shows as "Off".
+    /// </summary>
     public static int NormalizeVisibleIdleCacheCleanupDelaySeconds(
         int delaySeconds) =>
-        delaySeconds == CleanupNever
-            ? CleanupAfter15Minutes
-            : delaySeconds is
+        delaySeconds == CleanupNever || IsSharedIdleDelay(delaySeconds)
+            ? delaySeconds
+            : DefaultVisibleIdleCacheCleanupDelaySeconds;
+
+    /// <summary>
+    /// Quiet time before the idle working-set trim. "Off" is stored in
+    /// <see cref="PerformanceSettingsSlice.IdleWorkingSetTrimEnabled"/>, so
+    /// this field only holds one of the shared finite delays.
+    /// </summary>
+    public static int NormalizeIdleWorkingSetTrimDelaySeconds(int delaySeconds) =>
+        IsSharedIdleDelay(delaySeconds)
+            ? delaySeconds
+            : DefaultIdleWorkingSetTrimDelaySeconds;
+
+    private static bool IsSharedIdleDelay(int delaySeconds) =>
+        delaySeconds is
+            CleanupAfter10Seconds or
             CleanupAfter30Seconds or
             CleanupAfter1Minute or
             CleanupAfter5Minutes or
             CleanupAfter10Minutes or
-            CleanupAfter15Minutes
-                ? delaySeconds
-                : DefaultVisibleIdleCacheCleanupDelaySeconds;
+            CleanupAfter15Minutes;
 
     public static int NormalizeTransientWindowReleaseDelaySeconds(
         int delaySeconds) =>
@@ -143,6 +217,18 @@ public static class PerformanceSettingsPolicy
                 ? delaySeconds
                 : DefaultTransientWindowReleaseDelaySeconds;
 
+    public static bool ResolveEffectiveKeepCapsuleContentWarm(AppSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        // Both presets keep collapsed capsule content warm; only a Custom
+        // mode honours the user's stored switch.
+        return NormalizeMode(settings.Performance.PerformanceMode) switch
+        {
+            ModeCustom => settings.Performance.KeepCapsuleContentWarm,
+            _ => true
+        };
+    }
+
     public static EffectivePerformanceSettings Resolve(AppSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
@@ -150,31 +236,21 @@ public static class PerformanceSettingsPolicy
         string mode = NormalizeMode(settings.PerformanceMode);
         return mode switch
         {
-            ModeResourceSaver => new(
-                mode,
-                CleanupAfter30Seconds,
-                CleanupAfter1Minute,
-                settings.EnableTextMarqueeAnimations,
-                settings.EnableVinylRotationAnimations,
-                settings.EnableGlanceImageAutoRotation,
-                settings.EnableCompactAmbientAnimations,
-                CleanupAfter5Minutes,
-                CleanupAfter2Minutes,
-                CacheBudgetSmall,
-                HiddenCacheCleanupScopeAllRecreatable),
+            ModeResourceSaver => s_resourceSaverPreset with
+            {
+                AllowTextMarqueeAnimations = settings.EnableTextMarqueeAnimations,
+                AllowVinylRotationAnimations = settings.EnableVinylRotationAnimations,
+                AllowGlanceImageAutoRotation = settings.EnableGlanceImageAutoRotation,
+                AllowCompactAmbientAnimations = settings.EnableCompactAmbientAnimations
+            },
             ModeCustom => ResolveCustom(settings),
-            _ => new(
-                ModeBalanced,
-                CleanupAfter30Seconds,
-                CleanupAfter5Minutes,
-                settings.EnableTextMarqueeAnimations,
-                settings.EnableVinylRotationAnimations,
-                settings.EnableGlanceImageAutoRotation,
-                settings.EnableCompactAmbientAnimations,
-                CleanupAfter10Minutes,
-                CleanupAfter10Minutes,
-                CacheBudgetBalanced,
-                HiddenCacheCleanupScopeAllRecreatable)
+            _ => s_balancedPreset with
+            {
+                AllowTextMarqueeAnimations = settings.EnableTextMarqueeAnimations,
+                AllowVinylRotationAnimations = settings.EnableVinylRotationAnimations,
+                AllowGlanceImageAutoRotation = settings.EnableGlanceImageAutoRotation,
+                AllowCompactAmbientAnimations = settings.EnableCompactAmbientAnimations
+            }
         };
     }
 
@@ -200,6 +276,7 @@ public static class PerformanceSettingsPolicy
             settings.EnableGlanceImageAutoRotation;
         bool allowCompactAmbientAnimations =
             settings.EnableCompactAmbientAnimations;
+        bool keepCapsuleWarm = settings.Performance.KeepCapsuleContentWarm;
 
         if (!string.Equals(mode, ModeCustom, StringComparison.Ordinal))
         {
@@ -209,6 +286,7 @@ public static class PerformanceSettingsPolicy
             transientWindowDelay = preset.TransientWindowReleaseDelaySeconds;
             cacheBudget = preset.CacheBudget;
             hiddenCleanupScope = preset.HiddenCacheCleanupScope;
+            keepCapsuleWarm = preset.KeepCapsuleContentWarm;
         }
 
         bool changed = false;
@@ -227,6 +305,10 @@ public static class PerformanceSettingsPolicy
             transientWindowDelay,
             value => settings.TransientWindowReleaseDelaySeconds = value);
         changed |= SetIfChanged(
+            settings.Performance.IdleWorkingSetTrimDelaySeconds,
+            NormalizeIdleWorkingSetTrimDelaySeconds(settings.Performance.IdleWorkingSetTrimDelaySeconds),
+            value => settings.Performance.IdleWorkingSetTrimDelaySeconds = value);
+        changed |= SetIfChanged(
             settings.PerformanceCacheBudget,
             cacheBudget,
             value => settings.PerformanceCacheBudget = value);
@@ -234,6 +316,10 @@ public static class PerformanceSettingsPolicy
             settings.HiddenCacheCleanupScope,
             hiddenCleanupScope,
             value => settings.HiddenCacheCleanupScope = value);
+        changed |= SetIfChanged(
+            settings.Performance.KeepCapsuleContentWarm,
+            keepCapsuleWarm,
+            value => settings.Performance.KeepCapsuleContentWarm = value);
         changed |= SetIfChanged(
             settings.EnableTextMarqueeAnimations,
             allowTextMarqueeAnimations,
@@ -304,6 +390,7 @@ public static class PerformanceSettingsPolicy
             preset.TransientWindowReleaseDelaySeconds;
         settings.PerformanceCacheBudget = preset.CacheBudget;
         settings.HiddenCacheCleanupScope = preset.HiddenCacheCleanupScope;
+        settings.Performance.KeepCapsuleContentWarm = preset.KeepCapsuleContentWarm;
         settings.EnableContinuousDecorativeAnimations =
             settings.EnableTextMarqueeAnimations &&
             settings.EnableVinylRotationAnimations &&
@@ -311,14 +398,10 @@ public static class PerformanceSettingsPolicy
             settings.EnableCompactAmbientAnimations;
     }
 
-    private static EffectivePerformanceSettings ResolvePreset(string mode)
-    {
-        var settings = new AppSettings
-        {
-            PerformanceMode = mode
-        };
-        return Resolve(settings);
-    }
+    private static EffectivePerformanceSettings ResolvePreset(string mode) =>
+        string.Equals(NormalizeMode(mode), ModeResourceSaver, StringComparison.Ordinal)
+            ? s_resourceSaverPreset
+            : s_balancedPreset;
 
     private static EffectivePerformanceSettings ResolveCustom(
         AppSettings settings)
@@ -346,7 +429,8 @@ public static class PerformanceSettingsPolicy
                 settings.TransientWindowReleaseDelaySeconds),
             cacheBudget,
             NormalizeHiddenCacheCleanupScope(
-                settings.HiddenCacheCleanupScope));
+                settings.HiddenCacheCleanupScope),
+            settings.Performance.KeepCapsuleContentWarm);
     }
 
     private static bool SetIfChanged<T>(

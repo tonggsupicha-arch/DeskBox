@@ -20,14 +20,24 @@ public sealed class CloudBackupSettingsSlice
     /// <summary>Account name; pairs with the vault-stored secret. Non-secret itself.</summary>
     public string CloudBackupUsername { get; set; } = string.Empty;
 
-    /// <summary>Independent toggle: todo data + its attachments.</summary>
+    /// <summary>Independent toggle: todo items only (every todo widget's
+    /// todo.json). Attachment files are deliberately NOT part of the domain —
+    /// see <see cref="Services.CloudBackupDomains"/>; they need a local full
+    /// backup.</summary>
     public bool CloudBackupTodoDataEnabled { get; set; }
 
-    /// <summary>Independent toggle: quick-capture data + its attachments.</summary>
+    /// <summary>Independent toggle: quick-capture records only
+    /// (quick-capture.json). Attachments and capture images stay out like the
+    /// todo domain's.</summary>
     public bool CloudBackupQuickCaptureDataEnabled { get; set; }
 
     /// <summary>Independent toggle: widget style projection (never layout/positions).</summary>
     public bool CloudBackupWidgetStyleEnabled { get; set; }
+
+    /// <summary>Independent toggle: custom widgets' manifests, logic,
+    /// locales and record stores — an explicit file whitelist, so no
+    /// attachment of any size ships, not only large ones.</summary>
+    public bool CloudBackupCustomWidgetsEnabled { get; set; }
 
     /// <summary>How many remote snapshots to keep.</summary>
     public int CloudBackupRetentionCount { get; set; } = 5;
@@ -72,6 +82,7 @@ public sealed class CloudBackupSettingsSlice
         CloudBackupTodoDataEnabled = other.CloudBackupTodoDataEnabled;
         CloudBackupQuickCaptureDataEnabled = other.CloudBackupQuickCaptureDataEnabled;
         CloudBackupWidgetStyleEnabled = other.CloudBackupWidgetStyleEnabled;
+        CloudBackupCustomWidgetsEnabled = other.CloudBackupCustomWidgetsEnabled;
         CloudBackupRetentionCount = other.CloudBackupRetentionCount;
         CloudBackupIntervalMinutes = other.CloudBackupIntervalMinutes;
         CloudBackupLastSuccessUtcTicks = other.CloudBackupLastSuccessUtcTicks;

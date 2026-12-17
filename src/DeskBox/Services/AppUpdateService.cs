@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Reflection;
@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using DeskBox.Models;
+using DeskBox.Platform;
 
 namespace DeskBox.Services;
 
@@ -14,21 +15,53 @@ public sealed partial class AppUpdateService : IAppUpdateService
 {
     public const string DefaultManifestUrl = "https://deskbox.fun/update/stable.json";
     public const string DefaultGitHubLatestReleaseApiUrl = "https://api.github.com/repos/Tianyu199509/DeskBox/releases/latest";
-    public const string DefaultManualDownloadUrl = "https://deskbox.fun/download";
+    public const string DefaultManualDownloadUrl = "https://deskbox.fun/download/";
+    private const string BlockedVersionsFileName = "blocked-versions.txt";
+
+    private static HashSet<string> s_sharedBlockedVersions = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly HttpClient _httpClient;
     private readonly string _manifestUrl;
     private readonly string _githubLatestReleaseApiUrl;
     private readonly string _updateRootPath;
+    private readonly string _blockedVersionsPath;
+    private readonly Func<string, AuthenticodeVerificationResult> _installerSignatureVerifier;
+    private readonly object _blockedVersionsGate = new();
+    private HashSet<string>? _cachedBlockedVersions;
 
     // Display-only manifest fetches are static calls (no service instance on
     // surfaces like the release-notes window), so they share one client
     // instead of allocating per call.
     private static readonly HttpClient s_contentHttpClient = CreateContentHttpClient();
+    private static readonly Lazy<HttpClient> s_defaultHttpClient = new(CreateDefaultHttpClient);
+
+    private static HttpClient CreateDefaultHttpClient() => CreateUpdateHttpClient(isMirror: false);
+
+    private static HttpClient CreateUpdateHttpClient(bool isMirror)
+    {
+        var client = new HttpClient(new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(1),
+            AllowAutoRedirect = !isMirror,
+            UseCookies = !isMirror,
+            AutomaticDecompression = isMirror ? System.Net.DecompressionMethods.None : System.Net.DecompressionMethods.All
+        })
+        {
+            Timeout = TimeSpan.FromSeconds(20)
+        };
+        client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("DeskBox", GetCurrentAppVersion()));
+        return client;
+    }
 
     private static HttpClient CreateContentHttpClient()
     {
-        var client = new HttpClient
+        var client = new HttpClient(new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(1),
+            AutomaticDecompression = System.Net.DecompressionMethods.All
+        })
         {
             Timeout = TimeSpan.FromSeconds(10)
         };
@@ -41,12 +74,39 @@ public sealed partial class AppUpdateService : IAppUpdateService
         string? manifestUrl = null,
         string? updateRootPath = null,
         string? githubLatestReleaseApiUrl = null)
+        : this(httpClient, manifestUrl, updateRootPath, githubLatestReleaseApiUrl, null)
     {
-        _httpClient = httpClient ?? new HttpClient();
-        _httpClient.Timeout = TimeSpan.FromSeconds(20);
-        _httpClient.DefaultRequestHeaders.UserAgent.Clear();
-        _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("DeskBox", GetCurrentAppVersion()));
+    }
 
+    internal AppUpdateService(
+        HttpClient? httpClient,
+        string? manifestUrl,
+        string? updateRootPath,
+        string? githubLatestReleaseApiUrl,
+        Func<string, AuthenticodeVerificationResult>? installerSignatureVerifier,
+        Func<bool>? isChinaRegion = null)
+    {
+        if (httpClient is null)
+        {
+            _httpClient = s_defaultHttpClient.Value;
+        }
+        else
+        {
+            _httpClient = httpClient;
+            if (_httpClient.DefaultRequestHeaders.UserAgent.Count == 0)
+            {
+                try
+                {
+                    _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("DeskBox", GetCurrentAppVersion()));
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+        }
+
+        _mirrorHttpClient = httpClient;
+        _isChinaRegion = isChinaRegion ?? UpdateDownloadRoutes.IsChinaRegion;
         _manifestUrl = string.IsNullOrWhiteSpace(manifestUrl)
             ? DefaultManifestUrl
             : manifestUrl;
@@ -56,6 +116,8 @@ public sealed partial class AppUpdateService : IAppUpdateService
         _updateRootPath = string.IsNullOrWhiteSpace(updateRootPath)
             ? DeskBoxDataPathService.Current.UpdatesDirectory
             : updateRootPath;
+        _blockedVersionsPath = Path.Combine(_updateRootPath, BlockedVersionsFileName);
+        _installerSignatureVerifier = installerSignatureVerifier ?? AuthenticodeTrustVerifier.VerifyFile;
     }
 
     public AppUpdateCheckResult? LastCheckResult { get; private set; }
@@ -66,16 +128,32 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
     private string? _lastDownloadedInstallerPath;
     private string? _lastDownloadedVersion;
+    private string? _lastDownloadedSha256;
     private int _downloadInProgress;
     private volatile bool _installerHelperArmed;
 
-    public string? LastDownloadedInstallerPath => _lastDownloadedInstallerPath;
+    public string? LastDownloadedInstallerPath
+    {
+        get
+        {
+            string? path = _lastDownloadedInstallerPath;
+            if (!string.IsNullOrWhiteSpace(path) && !File.Exists(path))
+            {
+                _lastDownloadedInstallerPath = null;
+                _lastDownloadedSha256 = null;
+                return null;
+            }
+
+            return path;
+        }
+    }
     public bool IsDownloadInProgress => Volatile.Read(ref _downloadInProgress) != 0;
 
     public void ClearLastDownloadedInstaller()
     {
         _lastDownloadedInstallerPath = null;
         _lastDownloadedVersion = null;
+        _lastDownloadedSha256 = null;
     }
 
     // Retiring a downloaded installer must also reclaim its files: each
@@ -123,17 +201,26 @@ public sealed partial class AppUpdateService : IAppUpdateService
     // running version's directory (still a retry source until the first
     // check retires it), the updater helper, the offline release-notes
     // cache, and the current version's installer log.
-    public void PruneStaleInstallerDirectories()
+    public void PruneStaleInstallerDirectories() =>
+        PruneStaleInstallerDirectories(GetCurrentAppVersion());
+
+    internal void PruneStaleInstallerDirectories(string currentVersion)
     {
         try
         {
-            string currentSegment = SanitizePathSegment(GetCurrentAppVersion());
+            if (string.IsNullOrWhiteSpace(_updateRootPath) ||
+                !Directory.Exists(_updateRootPath))
+            {
+                return;
+            }
+
+            string currentSegment = SanitizePathSegment(currentVersion);
             foreach (string directory in Directory.EnumerateDirectories(_updateRootPath))
             {
                 string name = Path.GetFileName(directory);
-                if (string.Equals(name, currentSegment, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(name, "helper", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(name, "release-notes", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(name, "helper", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "release-notes", StringComparison.OrdinalIgnoreCase) ||
+                    (IsRemoteVersionNewer(currentVersion, name) && !IsKnownBlockedVersion(name)))
                 {
                     continue;
                 }
@@ -154,10 +241,13 @@ public sealed partial class AppUpdateService : IAppUpdateService
                          _updateRootPath,
                          "installer-*.log"))
             {
+                string fileName = Path.GetFileName(logFile);
                 if (string.Equals(
-                        Path.GetFileName(logFile),
+                        fileName,
                         currentLogName,
-                        StringComparison.OrdinalIgnoreCase))
+                        StringComparison.OrdinalIgnoreCase) ||
+                    (TryExtractInstallerLogVersion(fileName, out string logVersion) &&
+                     IsRemoteVersionNewer(currentVersion, logVersion)))
                 {
                     continue;
                 }
@@ -165,7 +255,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
                 try
                 {
                     File.Delete(logFile);
-                    App.Log($"[Update] Pruned stale installer log '{Path.GetFileName(logFile)}'");
+                    App.Log($"[Update] Pruned stale installer log '{fileName}'");
                 }
                 catch (Exception ex)
                 {
@@ -177,6 +267,22 @@ public sealed partial class AppUpdateService : IAppUpdateService
         {
             App.Log($"[Update] Failed to sweep the updates root: {ex.Message}");
         }
+    }
+
+    private static bool TryExtractInstallerLogVersion(string fileName, out string version)
+    {
+        const string Prefix = "installer-";
+        const string Suffix = ".log";
+        if (fileName.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase) &&
+            fileName.EndsWith(Suffix, StringComparison.OrdinalIgnoreCase) &&
+            fileName.Length > Prefix.Length + Suffix.Length)
+        {
+            version = fileName[Prefix.Length..^Suffix.Length];
+            return true;
+        }
+
+        version = string.Empty;
+        return false;
     }
 
     public string ManifestUrl => _manifestUrl;
@@ -218,6 +324,17 @@ public sealed partial class AppUpdateService : IAppUpdateService
                 stream,
                 AppUpdateJsonContext.Default.UpdateManifest,
                 cancellationToken);
+            if (manifest is { SchemaVersion: 1 })
+            {
+                RecordBlockedVersions(manifest.BlockedVersions);
+                if (manifest.PushPaused ||
+                    manifest.IsVersionBlocked(manifest.Version) ||
+                    IsKnownBlockedVersion(manifest.Version))
+                {
+                    return new AppUpdateCheckResult(AppUpdateCheckStatus.UpToDate, currentVersion, manifest);
+                }
+            }
+
             if (manifest is null ||
                 !TrySelectInstallerForArchitecture(
                     manifest,
@@ -232,13 +349,19 @@ public sealed partial class AppUpdateService : IAppUpdateService
                     "The update manifest is missing installer metadata for this processor architecture.");
             }
 
-            return IsRemoteVersionNewer(currentVersion, manifest.Version)
+            bool shouldOfferUpdate =
+                !manifest.PushPaused &&
+                !manifest.IsVersionBlocked(manifest.Version) &&
+                !IsKnownBlockedVersion(manifest.Version) &&
+                IsRemoteVersionNewer(currentVersion, manifest.Version);
+
+            return shouldOfferUpdate
                 ? new AppUpdateCheckResult(AppUpdateCheckStatus.UpdateAvailable, currentVersion, manifest)
                 : new AppUpdateCheckResult(AppUpdateCheckStatus.UpToDate, currentVersion, manifest);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or IOException)
         {
-            return new AppUpdateCheckResult(AppUpdateCheckStatus.Failed, currentVersion, errorMessage: ex.Message);
+            return new AppUpdateCheckResult(AppUpdateCheckStatus.Failed, currentVersion, errorMessage: FormatUpdateCheckErrorMessage(ex));
         }
     }
 
@@ -264,14 +387,53 @@ public sealed partial class AppUpdateService : IAppUpdateService
                     "The GitHub release metadata is missing required fields.");
             }
 
+            if (IsKnownBlockedVersion(manifest.Version))
+            {
+                return new AppUpdateCheckResult(
+                    AppUpdateCheckStatus.Failed,
+                    currentVersion,
+                    errorMessage: $"Release {manifest.Version} is blocked by server policy.");
+            }
+
             return IsRemoteVersionNewer(currentVersion, manifest.Version)
                 ? new AppUpdateCheckResult(AppUpdateCheckStatus.UpdateAvailable, currentVersion, manifest)
                 : new AppUpdateCheckResult(AppUpdateCheckStatus.UpToDate, currentVersion, manifest);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or IOException)
         {
-            return new AppUpdateCheckResult(AppUpdateCheckStatus.Failed, currentVersion, errorMessage: ex.Message);
+            return new AppUpdateCheckResult(AppUpdateCheckStatus.Failed, currentVersion, errorMessage: FormatUpdateCheckErrorMessage(ex));
         }
+    }
+
+    internal static string FormatUpdateCheckErrorMessage(Exception ex)
+    {
+        if (ex is TaskCanceledException)
+        {
+            return $"TIMEOUT: {ex.Message}";
+        }
+
+        if (ex is HttpRequestException httpEx)
+        {
+            if (httpEx.StatusCode is { } statusCode)
+            {
+                return $"HTTP_{(int)statusCode}: {httpEx.Message}";
+            }
+
+            if (httpEx.HttpRequestError is HttpRequestError.NameResolutionError
+                    or HttpRequestError.ConnectionError
+                    or HttpRequestError.ProxyTunnelError ||
+                httpEx.InnerException is System.Net.Sockets.SocketException)
+            {
+                return $"NETWORK_UNAVAILABLE: {httpEx.Message}";
+            }
+        }
+
+        if (ex.GetBaseException() is System.Net.Sockets.SocketException)
+        {
+            return $"NETWORK_UNAVAILABLE: {ex.Message}";
+        }
+
+        return ex.Message;
     }
 
     public async Task<AppUpdateDownloadResult> DownloadUpdateAsync(
@@ -295,8 +457,13 @@ public sealed partial class AppUpdateService : IAppUpdateService
             // Deep review R13 (R12 debt ③): the core reports every 128KB
             // chunk; the throttler collapses that to percent steps / 100ms
             // beats so the IPC push lane and the About page stop flooding.
+            // Use a synchronous IProgress<T> wrapper so every throttled progress
+            // tick completes inline before DownloadUpdateCoreAsync returns and
+            // before _downloadInProgress / DownloadCompleted fire (System.Progress<T>
+            // posts to the thread pool when constructed off-UI, which allowed the
+            // final 100% tick to land after DownloadCompleted).
             var throttle = new AppUpdateDownloadProgressThrottle();
-            var reportingProgress = new Progress<AppUpdateDownloadProgress>(p =>
+            var reportingProgress = new SynchronousProgress<AppUpdateDownloadProgress>(p =>
             {
                 if (!throttle.ShouldPush(p, Environment.TickCount64))
                 {
@@ -307,16 +474,18 @@ public sealed partial class AppUpdateService : IAppUpdateService
                 DownloadProgressChanged?.Invoke(p);
             });
             result = await DownloadUpdateCoreAsync(manifest, reportingProgress, cancellationToken);
+            if (result.Success && !string.IsNullOrWhiteSpace(result.FilePath))
+            {
+                _lastDownloadedInstallerPath = result.FilePath;
+                _lastDownloadedVersion = manifest.Version;
+                _lastDownloadedSha256 = string.IsNullOrWhiteSpace(manifest.Sha256)
+                    ? null
+                    : NormalizeSha256(manifest.Sha256);
+            }
         }
         finally
         {
             Volatile.Write(ref _downloadInProgress, 0);
-        }
-
-        if (result.Success && !string.IsNullOrWhiteSpace(result.FilePath))
-        {
-            _lastDownloadedInstallerPath = result.FilePath;
-            _lastDownloadedVersion = manifest.Version;
         }
 
         DownloadCompleted?.Invoke(result);
@@ -359,61 +528,47 @@ public sealed partial class AppUpdateService : IAppUpdateService
         string fileName = GetInstallerFileName(downloadUri, manifest.Version);
         string targetPath = Path.Combine(targetDirectory, fileName);
         string tempPath = targetPath + ".tmp";
+        string expectedSha256 = NormalizeSha256(manifest.Sha256);
 
         try
         {
             Directory.CreateDirectory(targetDirectory);
+            if (await TryReuseVerifiedInstallerAsync(targetPath, expectedSha256, progress, cancellationToken).ConfigureAwait(false))
+            {
+                return AppUpdateDownloadResult.Completed(targetPath);
+            }
+
             if (File.Exists(tempPath))
             {
                 File.Delete(tempPath);
             }
 
-            using var response = await _httpClient.GetAsync(
-                downloadUri,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
-            response.EnsureSuccessStatusCode();
-
-            long? totalBytes = response.Content.Headers.ContentLength;
-            if (totalBytes is null && manifest.Size > 0)
-            {
-                totalBytes = manifest.Size;
-            }
-
-            long bytesReceived = 0;
-            string actualSha256;
-            await using (var remoteStream = await response.Content.ReadAsStreamAsync(cancellationToken))
-            await using (var fileStream = new FileStream(
-                tempPath,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 1024 * 128,
-                useAsync: true))
-            using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
-            {
-                byte[] buffer = new byte[1024 * 128];
-                int bytesRead;
-                while ((bytesRead = await remoteStream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)) > 0)
-                {
-                    await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
-                    hash.AppendData(buffer, 0, bytesRead);
-                    bytesReceived += bytesRead;
-                    progress?.Report(new AppUpdateDownloadProgress(bytesReceived, totalBytes));
-                }
-
-                await fileStream.FlushAsync(cancellationToken);
-                actualSha256 = Convert.ToHexString(hash.GetHashAndReset());
-            }
-
-            if (!string.Equals(actualSha256, NormalizeSha256(manifest.Sha256), StringComparison.OrdinalIgnoreCase))
+            var transfer = await DownloadInstallerBytesAsync(manifest, downloadUri, tempPath, expectedSha256,
+                progress, cancellationToken).ConfigureAwait(false);
+            if (!transfer.Success)
             {
                 TryDelete(tempPath);
-                return AppUpdateDownloadResult.Failed(AppUpdateDownloadFailureKind.HashMismatch);
+                return transfer;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            AuthenticodeVerificationResult sigResult = _installerSignatureVerifier(tempPath);
+            if (!sigResult.IsTrustedOfficialRelease)
+            {
+                App.Log(
+                    $"[Update] Downloaded installer failed Authenticode publisher verification: " +
+                    $"status=0x{sigResult.WinTrustStatus:X8} hasValidSig={sigResult.HasAnyValidAuthenticodeSignature} " +
+                    $"cn='{sigResult.SignerCommonName ?? "none"}' root='{sigResult.RootThumbprint ?? "none"}' " +
+                    $"reason={sigResult.FailureReason}");
+                TryDelete(tempPath);
+                return AppUpdateDownloadResult.Failed(
+                    AppUpdateDownloadFailureKind.SignatureInvalid,
+                    sigResult.FailureReason);
             }
 
             File.Move(tempPath, targetPath, overwrite: true);
-            progress?.Report(new AppUpdateDownloadProgress(bytesReceived, totalBytes ?? bytesReceived));
+            long verifiedSize = new FileInfo(targetPath).Length;
+            progress?.Report(new AppUpdateDownloadProgress(verifiedSize, verifiedSize));
             return AppUpdateDownloadResult.Completed(targetPath);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -421,7 +576,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
             TryDelete(tempPath);
             return AppUpdateDownloadResult.Failed(AppUpdateDownloadFailureKind.Cancelled);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
             TryDelete(tempPath);
             return AppUpdateDownloadResult.Failed(AppUpdateDownloadFailureKind.Network, ex.Message);
@@ -433,6 +588,65 @@ public sealed partial class AppUpdateService : IAppUpdateService
         }
     }
 
+    private async Task<bool> TryReuseVerifiedInstallerAsync(
+        string targetPath,
+        string expectedSha256,
+        IProgress<AppUpdateDownloadProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        if (!File.Exists(targetPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            long length;
+            string actualSha256;
+            await using (var existingStream = new FileStream(
+                targetPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: 1024 * 128,
+                useAsync: true))
+            {
+                length = existingStream.Length;
+                byte[] hashBytes = await SHA256.HashDataAsync(existingStream, cancellationToken).ConfigureAwait(false);
+                actualSha256 = Convert.ToHexString(hashBytes);
+            }
+
+            if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                TryDelete(targetPath);
+                return false;
+            }
+
+            AuthenticodeVerificationResult sigResult = _installerSignatureVerifier(targetPath);
+            if (!sigResult.IsTrustedOfficialRelease)
+            {
+                App.Log(
+                    $"[Update] Cached installer failed Authenticode verification; discarding cached installer: " +
+                    $"status=0x{sigResult.WinTrustStatus:X8} reason={sigResult.FailureReason}");
+                TryDelete(targetPath);
+                return false;
+            }
+
+            progress?.Report(new AppUpdateDownloadProgress(length, length));
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Fall through and re-download if the existing file cannot be read.
+        }
+
+        return false;
+    }
+
     public AppUpdateInstallResult StartInstallerHelper(
         string installerPath,
         bool silent = true,
@@ -440,6 +654,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
     {
         if (string.IsNullOrWhiteSpace(installerPath) || !File.Exists(installerPath))
         {
+            App.Log("[Update] StartInstallerHelper failed: downloaded installer does not exist.");
             return AppUpdateInstallResult.Failed("The downloaded installer no longer exists.");
         }
 
@@ -455,19 +670,40 @@ public sealed partial class AppUpdateService : IAppUpdateService
         if (!resolvedInstaller.StartsWith(
                 managedRoot + Path.DirectorySeparatorChar,
                 StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(Path.GetExtension(resolvedInstaller), ".exe", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(Path.GetExtension(resolvedInstaller), ".exe", StringComparison.OrdinalIgnoreCase) ||
+            HasReparsePointInHierarchy(resolvedInstaller, managedRoot))
         {
-            App.Log($"[Update] Rejected installer outside the managed update root: {installerPath}");
+            App.Log($"[Update] Rejected installer outside or reparse-redirected within the managed update root: {installerPath}");
             return AppUpdateInstallResult.Failed(
                 "The installer path is not inside DeskBox's managed update directory.");
         }
 
-        // From here to process exit this app hands the installer over to the
-        // detached updater: a periodic check landing in that window must not
-        // retire (delete) the directory the armed installer lives in.
-        _installerHelperArmed = true;
+        string? expectedSha256 =
+            !string.IsNullOrWhiteSpace(_lastDownloadedSha256) &&
+            !string.IsNullOrWhiteSpace(_lastDownloadedInstallerPath) &&
+            string.Equals(resolvedInstaller, Path.GetFullPath(_lastDownloadedInstallerPath), StringComparison.OrdinalIgnoreCase)
+                ? _lastDownloadedSha256
+                : null;
+        if (string.IsNullOrWhiteSpace(expectedSha256))
+        {
+            App.Log($"[Update] StartInstallerHelper refused: missing verified SHA-256 metadata for '{resolvedInstaller}'.");
+            return AppUpdateInstallResult.Failed(
+                "The downloaded installer is missing verified SHA-256 metadata. Please download the update again.");
+        }
 
-        string? appPath = Environment.ProcessPath;
+        AuthenticodeVerificationResult sigResult = _installerSignatureVerifier(resolvedInstaller);
+        if (!sigResult.IsTrustedOfficialRelease)
+        {
+            App.Log(
+                $"[Update] StartInstallerHelper refused: installer failed Authenticode publisher verification " +
+                $"(status=0x{sigResult.WinTrustStatus:X8}, reason={sigResult.FailureReason}).");
+            TryDelete(resolvedInstaller);
+            ClearLastDownloadedInstaller();
+            return AppUpdateInstallResult.Failed(
+                "The downloaded installer failed publisher signature verification. Please download the update again.");
+        }
+
+        string? appPath = AppExecutablePath.ResolveMainExecutablePath();
         if (string.IsNullOrWhiteSpace(appPath) || !File.Exists(appPath))
         {
             appPath = Path.Combine(AppContext.BaseDirectory, "DeskBox.exe");
@@ -475,6 +711,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
         if (!TryGetInstallDirectory(appPath, out string installDirectory))
         {
+            App.Log("[Update] StartInstallerHelper failed: could not resolve current installation directory.");
             return AppUpdateInstallResult.Failed(
                 "DeskBox could not determine the current installation directory. Please use the manual installer instead.");
         }
@@ -484,6 +721,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
             string helperPath = PrepareDetachedUpdaterHelper(AppContext.BaseDirectory, _updateRootPath);
             if (!File.Exists(helperPath))
             {
+                App.Log("[Update] StartInstallerHelper failed: DeskBox.Updater.exe was not found in the application directory.");
                 return AppUpdateInstallResult.Failed("DeskBox.Updater.exe was not found in the application directory.");
             }
 
@@ -492,12 +730,14 @@ public sealed partial class AppUpdateService : IAppUpdateService
                 FileName = helperPath,
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                WorkingDirectory = AppContext.BaseDirectory
+                WorkingDirectory = Path.GetDirectoryName(helperPath) ?? _updateRootPath
             };
             startInfo.ArgumentList.Add("--pid");
             startInfo.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
             startInfo.ArgumentList.Add("--installer");
-            startInfo.ArgumentList.Add(installerPath);
+            startInfo.ArgumentList.Add(resolvedInstaller);
+            startInfo.ArgumentList.Add("--sha256");
+            startInfo.ArgumentList.Add(expectedSha256);
             startInfo.ArgumentList.Add("--app");
             startInfo.ArgumentList.Add(appPath);
             startInfo.ArgumentList.Add("--install-dir");
@@ -519,13 +759,51 @@ public sealed partial class AppUpdateService : IAppUpdateService
                 }
             }
 
-            Process.Start(startInfo);
+            // Latch right before launch and clear if Process.Start fails so a
+            // failed helper start does not permanently suppress cleanup.
+            _installerHelperArmed = true;
+            if (Process.Start(startInfo) is null)
+            {
+                _installerHelperArmed = false;
+                return AppUpdateInstallResult.Failed("DeskBox.Updater.exe did not start.");
+            }
+
             return AppUpdateInstallResult.Started();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
+            _installerHelperArmed = false;
+            int? nativeError = ex is System.ComponentModel.Win32Exception win32 ? win32.NativeErrorCode : null;
+            App.Log(
+                $"[Update] StartInstallerHelper failed: exception={ex.GetType().Name} " +
+                $"nativeError={(nativeError?.ToString(CultureInfo.InvariantCulture) ?? "none")} " +
+                $"message={ex.Message}");
+            if (nativeError is int errorCode && IsPolicyOrSignatureBlockWin32Error(errorCode))
+            {
+                return AppUpdateInstallResult.PolicyBlocked(ex.Message);
+            }
+
             return AppUpdateInstallResult.Failed(ex.Message);
         }
+    }
+
+    internal static bool IsPolicyOrSignatureBlockWin32Error(int nativeErrorCode)
+    {
+        int code = (nativeErrorCode & unchecked((int)0xFFFF0000)) == unchecked((int)0x80070000)
+            ? nativeErrorCode & 0xFFFF
+            : nativeErrorCode;
+
+        return code switch
+        {
+            577 => true, // ERROR_INVALID_IMAGE_HASH
+            786 => true, // ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY
+            1260 => true, // ERROR_ACCESS_DISABLED_BY_POLICY
+            4551 => true, // ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (Smart App Control / WDAC)
+            >= 4556 and <= 4559 => true, // ERROR_SYSTEM_INTEGRITY_REPUTATION_*
+            >= 4580 and <= 4582 => true, // ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE / UNATTAINABLE / EXPLICIT_DENY
+            8235 => true, // ERROR_DS_REFERRAL (UAC ValidateAdminCodeSignatures)
+            _ => false
+        };
     }
 
     /// <summary>
@@ -554,6 +832,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
             LocalizationService.LanguageBengali => "bengali",
             LocalizationService.LanguageRussian => "russian",
             LocalizationService.LanguageKorean => "korean",
+            LocalizationService.LanguageTurkish => "turkish",
             LocalizationService.LanguageThai => "thai",
             _ => null,
         };
@@ -602,6 +881,11 @@ public sealed partial class AppUpdateService : IAppUpdateService
         }
 
         string helperRoot = Path.Combine(updateRootPath, "helper");
+        if ((Directory.Exists(updateRootPath) && (File.GetAttributes(updateRootPath) & FileAttributes.ReparsePoint) != 0) ||
+            (Directory.Exists(helperRoot) && (File.GetAttributes(helperRoot) & FileAttributes.ReparsePoint) != 0))
+        {
+            throw new IOException("Refusing to stage detached updater helper inside a reparse-point directory.");
+        }
 
         // Clean up stale helper directories from previous updates.
         try
@@ -628,7 +912,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
         string helperDirectory = Path.Combine(
             helperRoot,
-            $"{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Environment.ProcessId.ToString(CultureInfo.InvariantCulture)}");
+            FormattableString.Invariant($"{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Environment.ProcessId}"));
         Directory.CreateDirectory(helperDirectory);
 
         foreach (var sourcePath in Directory.EnumerateFiles(appDirectory, "DeskBox.Updater.*", SearchOption.TopDirectoryOnly))
@@ -638,6 +922,41 @@ public sealed partial class AppUpdateService : IAppUpdateService
         }
 
         return Path.Combine(helperDirectory, "DeskBox.Updater.exe");
+    }
+
+    private static bool HasReparsePointInHierarchy(string fullTargetPath, string fullStopRootPath)
+    {
+        try
+        {
+            if (File.Exists(fullTargetPath) &&
+                (File.GetAttributes(fullTargetPath) & FileAttributes.ReparsePoint) != 0)
+            {
+                return true;
+            }
+
+            string? current = Path.GetDirectoryName(fullTargetPath);
+            while (!string.IsNullOrWhiteSpace(current))
+            {
+                if (Directory.Exists(current) &&
+                    (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return true;
+                }
+
+                if (string.Equals(current, fullStopRootPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                current = Path.GetDirectoryName(current);
+            }
+
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     public static string GetCurrentAppVersion()
@@ -731,6 +1050,12 @@ public sealed partial class AppUpdateService : IAppUpdateService
             stream,
             AppUpdateJsonContext.Default.UpdateManifest,
             cancellationToken);
+        if (manifest is { SchemaVersion: 1 } &&
+            string.Equals(manifestUrl, DefaultManifestUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            UpdateSharedBlockedVersions(manifest.BlockedVersions);
+        }
+
         return IsContentManifestUsable(manifest) ? manifest : null;
     }
 
@@ -743,6 +1068,92 @@ public sealed partial class AppUpdateService : IAppUpdateService
     }
 
     /// <summary>
+    /// Normalizes a server manifest before handing it to release-notes display
+    /// surfaces so an emergency push pause (sentinel version <c>1.0.0</c> with
+    /// <c>pushPaused: true</c>) or a rolled-back feed never pollutes the
+    /// release-notes header, version rail, or disk cache under <c>1.0.0</c>.
+    /// </summary>
+    public static AppUpdateManifest NormalizeManifestForReleaseNotes(
+        AppUpdateManifest? manifest,
+        string currentVersion)
+    {
+        string safeCurrent = string.IsNullOrWhiteSpace(currentVersion)
+            ? GetCurrentAppVersion()
+            : currentVersion.Trim();
+
+        if (manifest is null)
+        {
+            return CreateReleaseNotesOnlyManifest(safeCurrent);
+        }
+
+        List<string> blocked = manifest.BlockedVersions is { Count: > 0 }
+            ? [.. manifest.BlockedVersions]
+            : [];
+
+        bool isSentinelPause =
+            manifest.PushPaused ||
+            string.Equals(AppUpdateManifest.NormalizeVersionToken(manifest.Version), "1.0.0", StringComparison.OrdinalIgnoreCase);
+
+        if (isSentinelPause)
+        {
+            string candidatePublic = manifest.PublicVersion?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(candidatePublic) &&
+                !string.Equals(AppUpdateManifest.NormalizeVersionToken(candidatePublic), "1.0.0", StringComparison.OrdinalIgnoreCase) &&
+                !manifest.IsVersionBlocked(candidatePublic) &&
+                (!IsRemoteVersionNewer(candidatePublic, safeCurrent) || manifest.IsVersionBlocked(safeCurrent)))
+            {
+                return new AppUpdateManifest
+                {
+                    SchemaVersion = manifest.SchemaVersion,
+                    Channel = manifest.Channel,
+                    Version = AppUpdateManifest.NormalizeVersionToken(candidatePublic),
+                    ReleaseDate = manifest.ReleaseDate,
+                    ReleaseNotesUrl = manifest.ReleaseNotesUrl,
+                    Summary = new Dictionary<string, string>(manifest.Summary, StringComparer.OrdinalIgnoreCase),
+                    ReleaseNotes = new Dictionary<string, string>(manifest.ReleaseNotes, StringComparer.OrdinalIgnoreCase),
+                    BlockedVersions = blocked,
+                };
+            }
+
+            AppUpdateManifest fallback = CreateReleaseNotesOnlyManifest(safeCurrent);
+            fallback.BlockedVersions = blocked;
+            return fallback;
+        }
+
+        if (manifest.IsVersionBlocked(manifest.Version) ||
+            (IsRemoteVersionNewer(manifest.Version, safeCurrent) && !manifest.IsVersionBlocked(safeCurrent)))
+        {
+            AppUpdateManifest fallback = CreateReleaseNotesOnlyManifest(safeCurrent);
+            fallback.BlockedVersions = blocked;
+            return fallback;
+        }
+
+        return manifest;
+    }
+
+    public static bool IsVersionBlockedForReleaseNotes(string? version, AppUpdateManifest? activeManifest = null)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            return true;
+        }
+
+        string normalized = AppUpdateManifest.NormalizeVersionToken(version);
+        if (string.Equals(normalized, "1.0.0", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (activeManifest is not null && activeManifest.IsVersionBlocked(normalized))
+        {
+            return true;
+        }
+
+        HashSet<string> sharedBlocked = Volatile.Read(ref s_sharedBlockedVersions);
+        return sharedBlocked.Contains(normalized);
+    }
+
+    /// <summary>
     /// Builds a display-only manifest that resolves notes for an exact
     /// version through the project's GitHub release tag; the release-notes
     /// loader converts github.com tag pages to the API endpoint and caches
@@ -750,14 +1161,20 @@ public sealed partial class AppUpdateService : IAppUpdateService
     /// reachable or when the published manifest already moved on to a newer
     /// version than the one that needs showing.
     /// </summary>
-    public static AppUpdateManifest CreateReleaseNotesOnlyManifest(string version)
+    public static AppUpdateManifest CreateReleaseNotesOnlyManifest(string version) =>
+        CreateReleaseNotesOnlyManifest(version, AppDistributionService.Current);
+
+    internal static AppUpdateManifest CreateReleaseNotesOnlyManifest(string version, AppDistributionService distribution)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
+        bool isStore = distribution.IsMicrosoftStore || distribution.IsStorePackageIdentity;
         return new AppUpdateManifest
         {
-            Channel = "direct",
+            Channel = isStore ? "store" : "direct",
             Version = version.Trim(),
-            ReleaseNotesUrl = $"https://github.com/Tianyu199509/DeskBox/releases/tag/v{version.Trim()}",
+            ReleaseNotesUrl = isStore
+                ? string.Empty
+                : $"https://github.com/Tianyu199509/DeskBox/releases/tag/v{version.Trim()}",
         };
     }
 
@@ -839,7 +1256,10 @@ public sealed partial class AppUpdateService : IAppUpdateService
             return null;
         }
 
-        var installerAsset = release.Assets.FirstOrDefault(IsInstallerAsset);
+        // A release object from a proxy or mirror may carry "assets": null;
+        // treat it like a release without assets instead of throwing.
+        GitHubReleaseAsset[] assets = release.Assets ?? [];
+        var installerAsset = assets.FirstOrDefault(IsInstallerAsset);
         if (installerAsset is null || string.IsNullOrWhiteSpace(installerAsset.BrowserDownloadUrl))
         {
             return null;
@@ -848,7 +1268,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
         string sha256 = ExtractSha256FromDigest(installerAsset.Digest);
         if (string.IsNullOrWhiteSpace(sha256))
         {
-            var shaAsset = release.Assets.FirstOrDefault(asset =>
+            var shaAsset = assets.FirstOrDefault(asset =>
                 string.Equals(asset.Name, installerAsset.Name + ".sha256", StringComparison.OrdinalIgnoreCase));
             sha256 = await DownloadSha256FromAssetAsync(shaAsset, cancellationToken);
         }
@@ -882,12 +1302,15 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
     private async Task<string> DownloadSha256FromAssetAsync(GitHubReleaseAsset? shaAsset, CancellationToken cancellationToken)
     {
-        if (shaAsset is null || string.IsNullOrWhiteSpace(shaAsset.BrowserDownloadUrl))
+        if (shaAsset is null ||
+            string.IsNullOrWhiteSpace(shaAsset.BrowserDownloadUrl) ||
+            !Uri.TryCreate(shaAsset.BrowserDownloadUrl, UriKind.Absolute, out Uri? shaUri) ||
+            !IsTrustedInstallerDownloadUri(shaUri))
         {
             return string.Empty;
         }
 
-        using var response = await _httpClient.GetAsync(shaAsset.BrowserDownloadUrl, cancellationToken);
+        using var response = await _httpClient.GetAsync(shaUri, cancellationToken);
         response.EnsureSuccessStatusCode();
         string content = await response.Content.ReadAsStringAsync(cancellationToken);
         return ExtractSha256FromText(content);
@@ -905,7 +1328,11 @@ public sealed partial class AppUpdateService : IAppUpdateService
         // must keep it — that is exactly the downloaded-but-not-yet-
         // installed state the 24h loop would otherwise strand.
         if (result.IsUpdateAvailable && result.Manifest is { } offered &&
-            !string.Equals(offered.Version, _lastDownloadedVersion, StringComparison.Ordinal))
+            (_lastDownloadedVersion is null ||
+             !string.Equals(
+                 AppUpdateManifest.NormalizeVersionToken(offered.Version),
+                 AppUpdateManifest.NormalizeVersionToken(_lastDownloadedVersion),
+                 StringComparison.OrdinalIgnoreCase)))
         {
             if (!_installerHelperArmed)
             {
@@ -914,7 +1341,9 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
             ClearLastDownloadedInstaller();
         }
-        else if (result.Status == AppUpdateCheckStatus.UpToDate && _lastDownloadedInstallerPath is not null)
+        else if ((result.Status == AppUpdateCheckStatus.UpToDate ||
+                  (_lastDownloadedVersion is not null && IsKnownBlockedVersion(_lastDownloadedVersion))) &&
+                 _lastDownloadedInstallerPath is not null)
         {
             if (!_installerHelperArmed)
             {
@@ -926,6 +1355,106 @@ public sealed partial class AppUpdateService : IAppUpdateService
 
         CheckCompleted?.Invoke(result);
         return result;
+    }
+
+    private void RecordBlockedVersions(IReadOnlyCollection<string>? blockedVersions)
+    {
+        var next = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (blockedVersions is not null)
+        {
+            foreach (string raw in blockedVersions)
+            {
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    next.Add(AppUpdateManifest.NormalizeVersionToken(raw));
+                }
+            }
+        }
+
+        lock (_blockedVersionsGate)
+        {
+            _cachedBlockedVersions = next;
+            try
+            {
+                if (next.Count == 0)
+                {
+                    DeskBox.Platform.CustomWidgetStorageFileOps.DeleteFileIfExists(_blockedVersionsPath);
+                }
+                else
+                {
+                    Directory.CreateDirectory(_updateRootPath);
+                    DeskBox.Platform.CustomWidgetStorageFileOps.ReplaceTextFileAtomically(
+                        _blockedVersionsPath,
+                        string.Join(Environment.NewLine, next.OrderBy(v => v, StringComparer.OrdinalIgnoreCase)));
+                }
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[Update] Failed to persist blocked versions: {ex.Message}");
+            }
+        }
+
+        if (string.Equals(
+                Path.GetFullPath(_updateRootPath),
+                Path.GetFullPath(DeskBoxDataPathService.Current.UpdatesDirectory),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            UpdateSharedBlockedVersions(next);
+        }
+    }
+
+    internal bool IsKnownBlockedVersion(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            return false;
+        }
+
+        string normalized = AppUpdateManifest.NormalizeVersionToken(version);
+        lock (_blockedVersionsGate)
+        {
+            if (_cachedBlockedVersions is null)
+            {
+                var loaded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    if (File.Exists(_blockedVersionsPath))
+                    {
+                        foreach (string line in File.ReadAllLines(_blockedVersionsPath))
+                        {
+                            if (!string.IsNullOrWhiteSpace(line))
+                            {
+                                loaded.Add(AppUpdateManifest.NormalizeVersionToken(line));
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                _cachedBlockedVersions = loaded;
+            }
+
+            return _cachedBlockedVersions.Contains(normalized);
+        }
+    }
+
+    private static void UpdateSharedBlockedVersions(IEnumerable<string>? blockedVersions)
+    {
+        var next = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (blockedVersions is not null)
+        {
+            foreach (string raw in blockedVersions)
+            {
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    next.Add(AppUpdateManifest.NormalizeVersionToken(raw));
+                }
+            }
+        }
+
+        Volatile.Write(ref s_sharedBlockedVersions, next);
     }
 
     internal static string GetInstallerFileName(Uri downloadUri, string version)
@@ -975,6 +1504,7 @@ public sealed partial class AppUpdateService : IAppUpdateService
     internal static bool IsInstallerAssetName(string assetName, string architectureSuffix)
     {
         return !string.IsNullOrWhiteSpace(architectureSuffix) &&
+            !string.IsNullOrWhiteSpace(assetName) &&
             assetName.StartsWith("DeskBox_Setup_", StringComparison.OrdinalIgnoreCase) &&
             assetName.EndsWith($"_{architectureSuffix}.exe", StringComparison.OrdinalIgnoreCase);
     }
@@ -1062,6 +1592,11 @@ public sealed partial class AppUpdateService : IAppUpdateService
         catch
         {
         }
+    }
+
+    private sealed class SynchronousProgress<T>(Action<T> handler) : IProgress<T>
+    {
+        public void Report(T value) => handler(value);
     }
 
     private sealed class GitHubReleaseResponse

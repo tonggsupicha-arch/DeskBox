@@ -6,10 +6,21 @@ namespace DeskBox.Features.Music;
 // used by that XAML surface in NativeAOT builds, mirroring the
 // GlanceWidgetViewModel bridge pattern.
 [WinRT.GeneratedBindableCustomProperty([
+    nameof(AutoDetectStatusText),
     nameof(AvailableDisplayModeOptions),
+    nameof(AvailableSpectrumStyleOptions),
     nameof(DisplayMode),
     nameof(EnableCoverHoverMotion),
+    nameof(HasAutoDetectStatusText),
+    nameof(HasLocalLyricsFolder),
     nameof(HideTimelineWhenUnavailable),
+    nameof(IsSpectrumEnabled),
+    nameof(LocalLyricsFolder),
+    nameof(LocalLyricsFolderDisplayText),
+    nameof(ShowCapsuleLyrics),
+    nameof(ShowLyrics),
+    nameof(SpectrumLiveAudioCapture),
+    nameof(SpectrumStyle),
     nameof(UseArtworkBackdrop)
 ], [])]
 public sealed partial class MusicSettingsViewModel

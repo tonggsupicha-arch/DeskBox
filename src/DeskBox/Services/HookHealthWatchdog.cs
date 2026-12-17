@@ -145,21 +145,7 @@ internal sealed record HookWatchdogPolicy
 }
 
 /// <summary>
-/// Periodic health check for the low-level input hooks. Windows can silently
-/// unhook a callback whose owning process is memory-trimmed or throttled for
-/// too long, and nothing in the process notices until input is missed
-/// permanently. Detection is two-staged so the check itself has no side
-/// effects during idle: divergence (user input is flowing per
-/// GetLastInputInfo while the hook's callback stays silent) is free to
-/// observe; only a divergent target gets a single tagged canary injection as
-/// confirmation, and only a failed echo triggers re-registration. A target
-/// whose canary just echoed is left alone for a success cooldown: input
-/// flowing while a keyboard hook stays silent is the normal state of a
-/// mouse-only session, and re-probing it every cycle would feed synthetic
-/// keystrokes into the focused app once per silence window.
-/// RegisterHotKey chords have no hook to probe, so they are kept alive by a
-/// separate heartbeat: a periodic unregister+register round-trip with
-/// exponential backoff on failure to prevent registration storms.
+/// Periodic health check for the low-level input hooks.
 /// </summary>
 internal sealed class HookHealthWatchdog : IDisposable
 {
@@ -170,6 +156,8 @@ internal sealed class HookHealthWatchdog : IDisposable
     private readonly List<WatchSlot> _slots = new();
     private readonly List<MaintenanceSlot> _maintenanceSlots = new();
     private readonly object _slotsLock = new();
+    private WatchSlot[] _cachedWatchSlots = [];
+    private MaintenanceSlot[] _cachedMaintenanceSlots = [];
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _loop;
     private bool _disposed;
@@ -201,8 +189,6 @@ internal sealed class HookHealthWatchdog : IDisposable
         _policy = policy ?? HookWatchdogPolicy.Default;
         _dispatcherQueue = dispatcherQueue;
         _log = log ?? (_ => { });
-        // Routine per-round lines (the registration heartbeat) go to the
-        // routine channel; repairs and failures always use _log.
         _logRoutine = logRoutine ?? _log;
         _loop = Task.Run(LoopAsync);
     }
@@ -212,6 +198,7 @@ internal sealed class HookHealthWatchdog : IDisposable
         lock (_slotsLock)
         {
             _slots.Add(new WatchSlot { Resolve = resolve });
+            _cachedWatchSlots = _slots.ToArray();
         }
     }
 
@@ -220,15 +207,10 @@ internal sealed class HookHealthWatchdog : IDisposable
         lock (_slotsLock)
         {
             _maintenanceSlots.Add(new MaintenanceSlot { Resolve = resolve });
+            _cachedMaintenanceSlots = _maintenanceSlots.ToArray();
         }
     }
 
-    /// <summary>
-    /// Input is flowing (per GetLastInputInfo) but the hook callback has been
-    /// silent long enough that real input must have crossed it. The tick
-    /// counts are 32/64-bit GetTickCount-domain values; the subtraction is
-    /// intentionally unchecked so a 49.7-day wraparound stays correct.
-    /// </summary>
     internal static bool IsDivergent(
         uint lastInputTick,
         long lastCallbackTicks,
@@ -242,25 +224,117 @@ internal sealed class HookHealthWatchdog : IDisposable
                callbackSilentMs >= callbackSilentThresholdMs;
     }
 
+    private void SnapshotActiveSlotTargets(
+        out WatchSlot[] watchSlots,
+        out MaintenanceSlot[] maintenanceSlots,
+        out bool anyWatchProbeWanted,
+        out bool anyMaintenanceWanted)
+    {
+        watchSlots = Volatile.Read(ref _cachedWatchSlots);
+        maintenanceSlots = Volatile.Read(ref _cachedMaintenanceSlots);
+        anyWatchProbeWanted = false;
+        anyMaintenanceWanted = false;
+
+        for (int i = 0; i < watchSlots.Length; i++)
+        {
+            try
+            {
+                if (watchSlots[i].Resolve()?.HookProbeWanted == true)
+                {
+                    anyWatchProbeWanted = true;
+                    break;
+                }
+            }
+            catch
+            {
+                anyWatchProbeWanted = true;
+                break;
+            }
+        }
+
+        for (int i = 0; i < maintenanceSlots.Length; i++)
+        {
+            MaintenanceSlot slot = maintenanceSlots[i];
+            try
+            {
+                if (slot.Resolve()?.RegistrationMaintenanceWanted == true)
+                {
+                    anyMaintenanceWanted = true;
+                }
+                else
+                {
+                    slot.AttemptInFlight = false;
+                }
+            }
+            catch
+            {
+                anyMaintenanceWanted = true;
+            }
+        }
+    }
+
     internal Task RunCycleOnceAsync()
     {
+        SnapshotActiveSlotTargets(
+            out WatchSlot[] watchSlots,
+            out MaintenanceSlot[] maintenanceSlots,
+            out bool anyWatchProbeWanted,
+            out bool anyMaintenanceWanted);
+        if (!anyWatchProbeWanted && !anyMaintenanceWanted)
+        {
+            return Task.CompletedTask;
+        }
+
+        long nowTicks = Environment.TickCount64;
+        if (!anyWatchProbeWanted)
+        {
+            RunMaintenanceSlots(maintenanceSlots, nowTicks);
+            return Task.CompletedTask;
+        }
+
         bool inputKnown = Win32Helper.TryGetLastInputTickCount(out uint lastInputTick);
-        return RunCycleOnceAsync(inputKnown, lastInputTick, Environment.TickCount64);
+        bool? lazyForegroundUipiBlocked = null;
+        return RunCycleOnceCoreAsync(
+            watchSlots,
+            maintenanceSlots,
+            inputKnown,
+            lastInputTick,
+            nowTicks,
+            () => lazyForegroundUipiBlocked ??=
+                inputKnown &&
+                (Win32Helper.IsForegroundHigherIntegrityThanCurrentProcess() ||
+                 Win32Helper.IsFullscreenAppActive()));
     }
 
     /// <summary>
     /// One watchdog pass with an externally supplied clock/input snapshot so
     /// the decision logic can be exercised without real user input.
     /// </summary>
-    internal async Task RunCycleOnceAsync(bool inputKnown, uint lastInputTick, long nowTicks)
+    internal Task RunCycleOnceAsync(
+        bool inputKnown,
+        uint lastInputTick,
+        long nowTicks,
+        bool foregroundUipiBlocked = false)
     {
-        List<WatchSlot> slots;
-        List<MaintenanceSlot> maintenanceSlots;
-        lock (_slotsLock)
-        {
-            slots = new List<WatchSlot>(_slots);
-            maintenanceSlots = new List<MaintenanceSlot>(_maintenanceSlots);
-        }
+        WatchSlot[] watchSlots = Volatile.Read(ref _cachedWatchSlots);
+        MaintenanceSlot[] maintenanceSlots = Volatile.Read(ref _cachedMaintenanceSlots);
+        return RunCycleOnceCoreAsync(
+            watchSlots,
+            maintenanceSlots,
+            inputKnown,
+            lastInputTick,
+            nowTicks,
+            () => foregroundUipiBlocked);
+    }
+
+    private async Task RunCycleOnceCoreAsync(
+        WatchSlot[] slots,
+        MaintenanceSlot[] maintenanceSlots,
+        bool inputKnown,
+        uint lastInputTick,
+        long nowTicks,
+        Func<bool> isForegroundUipiBlocked)
+    {
 
         foreach (WatchSlot slot in slots)
         {
@@ -287,7 +361,7 @@ internal sealed class HookHealthWatchdog : IDisposable
 
             try
             {
-                await CheckTargetAsync(slot, target, inputKnown, lastInputTick, nowTicks)
+                await CheckTargetAsync(slot, target, inputKnown, lastInputTick, nowTicks, isForegroundUipiBlocked)
                     .ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -304,18 +378,14 @@ internal sealed class HookHealthWatchdog : IDisposable
         IHookHealthProbeTarget target,
         bool inputKnown,
         uint lastInputTick,
-        long nowTicks)
+        long nowTicks,
+        Func<bool> isForegroundUipiBlocked)
     {
         if (!target.HookProbeWanted)
         {
             return;
         }
 
-        // While the process is still starved a freshly re-registered hook just
-        // accumulates new timeouts; bound the churn with a per-slot cooldown
-        // that escalates only when recoveries keep dying within the rapid
-        // re-death window (starved process) rather than an aggressive
-        // environment (feedback 445: removals every 15-45 minutes).
         if (slot.HasRecovered &&
             nowTicks - slot.LastRecoveryTicks < CurrentRecoveryCooldownMs(slot))
         {
@@ -334,7 +404,8 @@ internal sealed class HookHealthWatchdog : IDisposable
                 target.LastHookCallbackTicks,
                 nowTicks,
                 _policy.RecentInputWindowMs,
-                _policy.CallbackSilentThresholdMs))
+                _policy.CallbackSilentThresholdMs) ||
+            isForegroundUipiBlocked())
         {
             return;
         }
@@ -346,9 +417,6 @@ internal sealed class HookHealthWatchdog : IDisposable
         }
         else
         {
-            // Canary side effects (one synthetic keystroke/mouse nudge) are
-            // user-visible in principle — always log them so field logs show
-            // the probe cadence without flipping verbose flags.
             _log($"[HookWatchdog] {target.ProbeName} silent while input flows; issuing tagged canary");
             dead = !await target.ProbeHookAliveAsync(_policy.CanaryEchoWaitMs).ConfigureAwait(false);
         }
@@ -384,8 +452,6 @@ internal sealed class HookHealthWatchdog : IDisposable
             return;
         }
 
-        // Without a dispatcher (unit tests, or a degenerate shutdown window)
-        // run the recovery inline on the watchdog thread.
         if (_dispatcherQueue is null)
         {
             InvokeRecovery(target);
@@ -406,7 +472,7 @@ internal sealed class HookHealthWatchdog : IDisposable
         }
     }
 
-    private void RunMaintenanceSlots(List<MaintenanceSlot> slots, long nowTicks)
+    private void RunMaintenanceSlots(MaintenanceSlot[] slots, long nowTicks)
     {
         foreach (MaintenanceSlot slot in slots)
         {
@@ -449,16 +515,12 @@ internal sealed class HookHealthWatchdog : IDisposable
     {
         if (!target.RegistrationMaintenanceWanted)
         {
-            // Suspended (recording) or disabled: there is no pending heartbeat
-            // whose outcome to evaluate, but past failures stay remembered.
             slot.AttemptInFlight = false;
             return;
         }
 
         if (slot.AttemptInFlight)
         {
-            // The round-trip runs asynchronously on the UI dispatcher; judge
-            // it by the target's health only after the grace window.
             if (nowTicks - slot.LastAttemptTicks < _policy.MaintenanceEvaluationGraceMs)
             {
                 return;
@@ -503,8 +565,6 @@ internal sealed class HookHealthWatchdog : IDisposable
             return;
         }
 
-        // Without a dispatcher (unit tests, or a degenerate shutdown window)
-        // run the heartbeat inline on the watchdog thread.
         if (_dispatcherQueue is null)
         {
             InvokeHeartbeat(target);
@@ -574,6 +634,23 @@ internal sealed class HookHealthWatchdog : IDisposable
         {
             _log($"[HookWatchdog] Heartbeat of {target.MaintenanceName} failed: {ex.Message}");
         }
+
+        // The heartbeat is the only periodic maintenance pass in the process, so it is where
+        // an idle UIAccess relay gets its retry. The relay's own state gates the attempt
+        // (support check, permanent-disable flag, a cooldown that doubles per failed start up
+        // to ten minutes, in-flight start); an active relay is left alone here because its
+        // rehook is driven by lifecycle recovery.
+        try
+        {
+            if (UIAccessRelayService.Current is { IsActive: false } idleRelay)
+            {
+                idleRelay.OnLifecycleRecoveryRequested();
+            }
+        }
+        catch (Exception ex)
+        {
+            _log($"[HookWatchdog] Relay recovery alongside {target.MaintenanceName} failed: {ex.Message}");
+        }
     }
 
     private async Task LoopAsync()
@@ -606,8 +683,6 @@ internal sealed class HookHealthWatchdog : IDisposable
         }
 
         _disposed = true;
-        // Cancel only — the loop may still be inside WaitForNextTickAsync and
-        // touching the token; the CTS carries no OS resource to release early.
         _cts.Cancel();
     }
 }

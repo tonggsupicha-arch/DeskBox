@@ -12,10 +12,10 @@ public sealed class PerformanceSettingsSlice
     public int HiddenCacheCleanupDelaySeconds { get; set; } = 30;
 
     /// <summary>Hidden cleanup scope. Valid values: <c>Warm</c>, <c>AllRecreatable</c>.</summary>
-    public string HiddenCacheCleanupScope { get; set; } = "AllRecreatable";
+    public string HiddenCacheCleanupScope { get; set; } = "Warm";
 
-    /// <summary>Finite delay before shrinking recreatable caches while visible widgets are inactive.</summary>
-    public int VisibleIdleCacheCleanupDelaySeconds { get; set; } = 5 * 60;
+    /// <summary>Delay before shrinking recreatable caches while visible widgets are inactive; <c>-1</c> turns the cleanup off.</summary>
+    public int VisibleIdleCacheCleanupDelaySeconds { get; set; } = Contracts.PerformanceOptionKinds.CleanupAfter15Minutes;
 
     /// <summary>
     /// Trim the process working set after the fully-hidden idle deep cleanup
@@ -24,6 +24,13 @@ public sealed class PerformanceSettingsSlice
     /// runs while widgets are visible or the user is interacting.
     /// </summary>
     public bool IdleWorkingSetTrimEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Quiet time DeskBox waits before the idle working-set trim, shared by
+    /// the hidden and visible tiers. Only meaningful while
+    /// <see cref="IdleWorkingSetTrimEnabled"/> is on.
+    /// </summary>
+    public int IdleWorkingSetTrimDelaySeconds { get; set; } = Contracts.PerformanceOptionKinds.CleanupAfter10Seconds;
 
     /// <summary>Experimental working-set trim once all widget hide animations have completed.</summary>
     public bool ImmediateHiddenWorkingSetTrimEnabled { get; set; } = true;
@@ -54,4 +61,11 @@ public sealed class PerformanceSettingsSlice
 
     /// <summary>Whether capsule glow, particle, breathing, and indeterminate ambient effects may run.</summary>
     public bool EnableCompactAmbientAnimations { get; set; } = true;
+
+    /// <summary>
+    /// Pre-warm collapsed capsule views in the background, retain them across idle periods
+    /// without 90-second hibernation or blank-shell deferred expansion so every expansion
+    /// animates live content from frame zero unless disabled by the user to save memory.
+    /// </summary>
+    public bool KeepCapsuleContentWarm { get; set; } = true;
 }

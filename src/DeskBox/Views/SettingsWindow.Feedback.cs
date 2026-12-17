@@ -1,3 +1,4 @@
+using DeskBox.Helpers;
 using DeskBox.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -211,6 +212,7 @@ public sealed partial class SettingsWindow
         {
             XamlRoot = SettingsRoot.XamlRoot,
             Title = T("Feedback.Dialog.Title"),
+            RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot),
             Content = dialogContent,
             PrimaryButtonText = T("Feedback.Dialog.Submit"),
             CloseButtonText = T("Common.Close"),
@@ -218,8 +220,16 @@ public sealed partial class SettingsWindow
         };
 
         // Rate limiting outlives a single validation pass: editing the text
-        // must not re-enable submit while the server window is still open.
+        // must not re-enable submit while the window is still open, yet the
+        // dialog auto-unlocks via timer once the cooldown expires (FB#1270).
         bool rateLimitedPrimaryDisabled = false;
+        DateTimeOffset? cooldownEndsAtUtc = null;
+        Microsoft.UI.Dispatching.DispatcherQueueTimer? cooldownTimer = null;
+
+        void StopCooldownTimer()
+        {
+            cooldownTimer?.Stop();
+        }
 
         void RefreshValidation()
         {
@@ -227,6 +237,51 @@ public sealed partial class SettingsWindow
             counterText.Text = _localizationService.Format("Feedback.Dialog.CharCount", length);
             tooShortText.Opacity = length is > 0 and < 10 ? 1 : 0;
             dialog.IsPrimaryButtonEnabled = !rateLimitedPrimaryDisabled && length is >= 10 and <= 2000;
+        }
+
+        void UpdateCooldownCountdown()
+        {
+            if (cooldownEndsAtUtc is not DateTimeOffset endsAt)
+            {
+                StopCooldownTimer();
+                return;
+            }
+
+            int remainingMinutes = FeedbackCooldownPolicy.ComputeDisplayRemainingMinutes(
+                DateTimeOffset.UtcNow,
+                endsAt);
+            if (remainingMinutes <= 0)
+            {
+                cooldownEndsAtUtc = null;
+                rateLimitedPrimaryDisabled = false;
+                errorText.Opacity = 0;
+                StopCooldownTimer();
+                RefreshValidation();
+                return;
+            }
+
+            errorText.Text = F("Feedback.Dialog.RateLimited", remainingMinutes);
+        }
+
+        void StartCooldownTimer(TimeSpan waitDuration)
+        {
+            cooldownEndsAtUtc = DateTimeOffset.UtcNow + waitDuration;
+            if (cooldownTimer is null)
+            {
+                Microsoft.UI.Dispatching.DispatcherQueue? queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+                if (queue is not null)
+                {
+                    cooldownTimer = queue.CreateTimer();
+                    cooldownTimer.Interval = TimeSpan.FromSeconds(1);
+                    cooldownTimer.IsRepeating = true;
+                    cooldownTimer.Tick += (_, _) => UpdateCooldownCountdown();
+                }
+            }
+
+            if (cooldownTimer is not null && !cooldownTimer.IsRunning)
+            {
+                cooldownTimer.Start();
+            }
         }
 
         void RestoreFormControls()
@@ -239,7 +294,7 @@ public sealed partial class SettingsWindow
             RefreshValidation();
         }
 
-        void ShowSubmitError(string message, bool disablePrimary)
+        void ShowSubmitError(string message, bool disablePrimary, TimeSpan? cooldownWait = null)
         {
             rateLimitedPrimaryDisabled = disablePrimary;
             errorText.Text = message;
@@ -248,9 +303,18 @@ public sealed partial class SettingsWindow
             if (disablePrimary)
             {
                 // Retrying inside the rate-limit window can only fail again;
-                // keep the button off so pressing it never looks silently
-                // ignored. The text stays editable for when the user returns.
+                // keep the button off while active, and start the countdown so
+                // it re-enables automatically once the cooldown ends.
                 dialog.IsPrimaryButtonEnabled = false;
+                if (cooldownWait is TimeSpan wait && wait > TimeSpan.Zero)
+                {
+                    StartCooldownTimer(wait);
+                }
+            }
+            else
+            {
+                cooldownEndsAtUtc = null;
+                StopCooldownTimer();
             }
         }
 
@@ -258,6 +322,8 @@ public sealed partial class SettingsWindow
 
         submitAnotherButton.Click += (_, _) =>
         {
+            cooldownEndsAtUtc = null;
+            StopCooldownTimer();
             rateLimitedPrimaryDisabled = false;
             errorText.Opacity = 0;
             formPanel.Visibility = Visibility.Visible;
@@ -271,6 +337,13 @@ public sealed partial class SettingsWindow
             // inputs disabled — RestoreFormControls undoes both, otherwise
             // the "submit another" form comes back dead.
             RestoreFormControls();
+            if (FeedbackService.TryGetRemainingCooldown() is TimeSpan remaining && remaining > TimeSpan.Zero)
+            {
+                int minutes = FeedbackCooldownPolicy.ComputeDisplayRemainingMinutes(
+                    DateTimeOffset.UtcNow,
+                    DateTimeOffset.UtcNow + remaining);
+                ShowSubmitError(F("Feedback.Dialog.RateLimited", minutes), disablePrimary: true, cooldownWait: remaining);
+            }
         };
 
         dialog.PrimaryButtonClick += async (_, args) =>
@@ -316,7 +389,13 @@ public sealed partial class SettingsWindow
                 }
                 else if (result.RetryAfterMinutes is int minutes && minutes > 0)
                 {
-                    ShowSubmitError(F("Feedback.Dialog.RateLimited", minutes), disablePrimary: true);
+                    TimeSpan wait = FeedbackCooldownPolicy.ResolveRateLimitWait(
+                        FeedbackService.TryGetRemainingCooldown(),
+                        minutes);
+                    int displayMinutes = FeedbackCooldownPolicy.ComputeDisplayRemainingMinutes(
+                        DateTimeOffset.UtcNow,
+                        DateTimeOffset.UtcNow + wait);
+                    ShowSubmitError(F("Feedback.Dialog.RateLimited", displayMinutes), disablePrimary: true, cooldownWait: wait);
                 }
                 else
                 {
@@ -337,6 +416,7 @@ public sealed partial class SettingsWindow
             }
         };
 
+        dialog.Closed += (_, _) => StopCooldownTimer();
         await dialog.ShowAsync();
     }
 
@@ -379,13 +459,38 @@ public sealed partial class SettingsWindow
         var dialog = new ContentDialog
         {
             XamlRoot = SettingsRoot.XamlRoot,
+            RequestedTheme = NeutralInteractionBrush.ResolveEffectiveElementTheme(SettingsRoot),
             Title = T("Feedback.My.Title"),
+            SecondaryButtonText = T("Common.Refresh"),
             CloseButtonText = T("Common.Close"),
-            MinWidth = 480,
+            MinWidth = 520,
+        };
+
+        using var dialogCts = new CancellationTokenSource();
+        bool dialogClosed = false;
+        int loadGeneration = 0;
+
+        dialog.Closed += (_, _) =>
+        {
+            dialogClosed = true;
+            try
+            {
+                dialogCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         };
 
         async Task LoadAsync()
         {
+            if (dialogClosed)
+            {
+                return;
+            }
+
+            int generation = ++loadGeneration;
+            dialog.IsSecondaryButtonEnabled = false;
             dialog.Content = new StackPanel
             {
                 Spacing = 12,
@@ -401,7 +506,28 @@ public sealed partial class SettingsWindow
                 },
             };
 
-            DeskBoxFeedbackMineResult result = await FeedbackService.GetMyFeedbackAsync();
+            DeskBoxFeedbackMineResult result;
+            try
+            {
+                result = await FeedbackService.GetMyFeedbackAsync(dialogCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[Feedback] Load my feedback failed unexpectedly: {ex}");
+                result = DeskBoxFeedbackMineResult.Failure();
+            }
+
+            if (dialogClosed || generation != loadGeneration)
+            {
+                return;
+            }
+
+            dialog.IsSecondaryButtonEnabled = true;
+
             if (!result.Ok)
             {
                 var retryButton = new Button { Content = T("Feedback.My.Retry") };
@@ -429,32 +555,42 @@ public sealed partial class SettingsWindow
                 return;
             }
 
-            var listPanel = new StackPanel { Spacing = 12 };
+            var listPanel = new StackPanel { Spacing = 12, Padding = new Thickness(0, 0, 8, 0) };
             foreach (DeskBoxFeedbackItem item in result.Items)
             {
-                listPanel.Children.Add(BuildMyFeedbackCard(item));
+                listPanel.Children.Add(BuildMyFeedbackCard(item, dialogCts.Token, () => dialogClosed));
             }
 
             dialog.Content = new ScrollViewer
             {
                 Content = listPanel,
-                MaxHeight = 420,
+                MaxHeight = 460,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             };
         }
+
+        dialog.SecondaryButtonClick += (sender, args) =>
+        {
+            args.Cancel = true;
+            _ = LoadAsync();
+        };
 
         _ = LoadAsync();
         await dialog.ShowAsync();
     }
 
-    private StackPanel BuildMyFeedbackCard(DeskBoxFeedbackItem item)
+    private UIElement BuildMyFeedbackCard(
+        DeskBoxFeedbackItem item,
+        CancellationToken dialogToken,
+        Func<bool> isDialogClosed)
     {
         string T(string key) => _localizationService.T(key);
+        string F(string key, object arg) => _localizationService.Format(key, arg);
 
         string typeLabel = item.Type == "bug" ? T("Feedback.Dialog.TypeBug") : T("Feedback.Dialog.TypeSuggestion");
         var metaText = new TextBlock
         {
-            Text = $"#{item.Id} · {typeLabel} · {StatusText(item.Status)} · {item.CreatedAt.ToLocalTime().ToString("d")}"
+            Text = $"#{item.Id} · {typeLabel} · {StatusText(item.Status)} · {item.CreatedAt.ToLocalTime():d}"
                 + (string.IsNullOrEmpty(item.AppVersion) ? string.Empty : $" · v{item.AppVersion}"),
             FontSize = 11.5,
             Opacity = 0.75,
@@ -467,42 +603,288 @@ public sealed partial class SettingsWindow
             Margin = new Thickness(0, 6, 0, 0),
         };
 
-        var card = new StackPanel();
+        var card = new StackPanel { Spacing = 0 };
         card.Children.Add(metaText);
         card.Children.Add(contentText);
 
-        if (!string.IsNullOrEmpty(item.Reply))
+        var messagesPanel = new StackPanel
         {
-            var replyLabel = new TextBlock
+            Spacing = 6,
+            Margin = new Thickness(0, 10, 0, 0),
+        };
+
+        if (item.Messages is { Count: > 0 })
+        {
+            foreach (DeskBoxFeedbackMessage message in item.Messages)
             {
-                Text = T("Feedback.My.ReplyLabel"),
-                FontSize = 11,
-                FontWeight = Microsoft.UI.Text.FontWeights.Bold,
-                Foreground = TryAccentBrush(),
-                Margin = new Thickness(0, 10, 0, 0),
-            };
-            var replyText = new TextBlock
-            {
-                Text = item.Reply,
-                TextWrapping = TextWrapping.Wrap,
-                FontSize = 12.5,
-            };
-            var replyBorder = new Border
-            {
-                Padding = new Thickness(10, 8, 10, 8),
-                CornerRadius = new CornerRadius(6),
-                BorderThickness = new Thickness(1),
-                Background = TryThemeBrush("CardBackgroundFillColorSecondaryBrush"),
-                BorderBrush = TryThemeBrush("CardStrokeColorDefaultBrush"),
-                Margin = new Thickness(0, 4, 0, 0),
-                Child = new StackPanel(),
-            };
-            ((StackPanel)replyBorder.Child).Children.Add(replyLabel);
-            ((StackPanel)replyBorder.Child).Children.Add(replyText);
-            card.Children.Add(replyBorder);
+                messagesPanel.Children.Add(BuildFeedbackMessageBubble(message));
+            }
+        }
+        else if (!string.IsNullOrEmpty(item.Reply))
+        {
+            messagesPanel.Children.Add(BuildFeedbackMessageBubble(
+                new DeskBoxFeedbackMessage(0, "official", null, item.Reply, item.CreatedAt),
+                showTimestamp: false));
         }
 
-        return card;
+        messagesPanel.Visibility = messagesPanel.Children.Count > 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        card.Children.Add(messagesPanel);
+
+        var addReplyButton = new Button
+        {
+            Content = T("Feedback.My.AddReply"),
+            FontSize = 12,
+            Padding = new Thickness(10, 4, 10, 5),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 10, 0, 0),
+        };
+
+        var replyBox = new TextBox
+        {
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MaxLength = 2000,
+            MinHeight = 68,
+            MaxHeight = 140,
+            PlaceholderText = T("Feedback.My.ReplyPlaceholder"),
+        };
+        ScrollViewer.SetVerticalScrollBarVisibility(replyBox, ScrollBarVisibility.Auto);
+
+        var replyErrorText = new TextBlock
+        {
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.9,
+            Visibility = Visibility.Collapsed,
+        };
+
+        var cancelReplyButton = new Button
+        {
+            Content = T("Common.Cancel"),
+            FontSize = 12,
+            Padding = new Thickness(10, 4, 10, 5),
+        };
+
+        var sendReplyButton = new Button
+        {
+            Content = T("Feedback.My.SendReply"),
+            FontSize = 12,
+            Padding = new Thickness(12, 4, 12, 5),
+            IsEnabled = false,
+        };
+        if (Application.Current?.Resources.TryGetValue("AccentButtonStyle", out object accentStyle) == true &&
+            accentStyle is Style buttonStyle)
+        {
+            sendReplyButton.Style = buttonStyle;
+        }
+
+        var composerPanel = new StackPanel
+        {
+            Spacing = 6,
+            Margin = new Thickness(0, 10, 0, 0),
+            Visibility = Visibility.Collapsed,
+        };
+        composerPanel.Children.Add(replyBox);
+        composerPanel.Children.Add(replyErrorText);
+        composerPanel.Children.Add(new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Children = { cancelReplyButton, sendReplyButton },
+        });
+
+        bool sendingReply = false;
+        void RefreshReplyButtonState()
+        {
+            int length = replyBox.Text.Trim().Length;
+            sendReplyButton.IsEnabled = !sendingReply && length is >= 2 and <= 2000;
+        }
+
+        replyBox.TextChanged += (_, _) =>
+        {
+            if (replyErrorText.Visibility == Visibility.Visible)
+            {
+                replyErrorText.Visibility = Visibility.Collapsed;
+            }
+
+            RefreshReplyButtonState();
+        };
+
+        addReplyButton.Click += (_, _) =>
+        {
+            addReplyButton.Visibility = Visibility.Collapsed;
+            composerPanel.Visibility = Visibility.Visible;
+            replyBox.Focus(FocusState.Programmatic);
+        };
+
+        cancelReplyButton.Click += (_, _) =>
+        {
+            replyErrorText.Visibility = Visibility.Collapsed;
+            composerPanel.Visibility = Visibility.Collapsed;
+            addReplyButton.Visibility = Visibility.Visible;
+        };
+
+        sendReplyButton.Click += async (_, _) =>
+        {
+            if (sendingReply || isDialogClosed())
+            {
+                return;
+            }
+
+            sendingReply = true;
+            replyBox.IsEnabled = false;
+            cancelReplyButton.IsEnabled = false;
+            sendReplyButton.IsEnabled = false;
+            replyErrorText.Visibility = Visibility.Collapsed;
+
+            try
+            {
+                DeskBoxFeedbackReplyResult replyResult = await FeedbackService.PostReplyAsync(
+                    item.Id,
+                    replyBox.Text,
+                    dialogToken);
+                if (isDialogClosed())
+                {
+                    return;
+                }
+
+                if (replyResult.Ok && replyResult.Message is { } createdMessage)
+                {
+                    messagesPanel.Children.Add(BuildFeedbackMessageBubble(createdMessage));
+                    messagesPanel.Visibility = Visibility.Visible;
+                    replyBox.Text = string.Empty;
+                    composerPanel.Visibility = Visibility.Collapsed;
+                    addReplyButton.Visibility = Visibility.Visible;
+                }
+                else if (replyResult.RetryAfterMinutes is int minutes && minutes > 0)
+                {
+                    replyErrorText.Text = F("Feedback.My.ReplyRateLimited", minutes);
+                    replyErrorText.Visibility = Visibility.Visible;
+                }
+                else if (string.Equals(replyResult.Error, "content_too_short", StringComparison.Ordinal))
+                {
+                    replyErrorText.Text = T("Feedback.My.ReplyTooShort");
+                    replyErrorText.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    replyErrorText.Text = T("Feedback.Dialog.NetworkError");
+                    replyErrorText.Visibility = Visibility.Visible;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                App.Log($"[Feedback] Reply submit failed unexpectedly: {ex}");
+                if (!isDialogClosed())
+                {
+                    replyErrorText.Text = T("Feedback.Dialog.NetworkError");
+                    replyErrorText.Visibility = Visibility.Visible;
+                }
+            }
+            finally
+            {
+                sendingReply = false;
+                if (!isDialogClosed())
+                {
+                    replyBox.IsEnabled = true;
+                    cancelReplyButton.IsEnabled = true;
+                    RefreshReplyButtonState();
+                }
+            }
+        };
+
+        card.Children.Add(addReplyButton);
+        card.Children.Add(composerPanel);
+
+        return new Border
+        {
+            Padding = new Thickness(12, 10, 12, 10),
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Background = TryThemeBrush("CardBackgroundFillColorDefaultBrush")
+                ?? TryThemeBrush("CardBackgroundFillColorSecondaryBrush"),
+            BorderBrush = TryThemeBrush("CardStrokeColorDefaultBrush"),
+            Child = card,
+        };
+    }
+
+    private Border BuildFeedbackMessageBubble(DeskBoxFeedbackMessage message, bool showTimestamp = true)
+    {
+        string T(string key) => _localizationService.T(key);
+
+        bool isOfficial = string.Equals(message.AuthorRole, "official", StringComparison.OrdinalIgnoreCase);
+        bool isOp = string.Equals(message.AuthorRole, "op", StringComparison.OrdinalIgnoreCase);
+        string authorLabel = isOfficial
+            ? T("Feedback.My.ReplyLabel")
+            : isOp
+                ? T("Feedback.My.MyReplyLabel")
+                : !string.IsNullOrWhiteSpace(message.AuthorNickname)
+                    ? message.AuthorNickname!
+                    : T("Feedback.My.CommunityReplyLabel");
+
+        var headerGrid = new Grid();
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var roleText = new TextBlock
+        {
+            Text = authorLabel,
+            FontSize = 11,
+            FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+            TextWrapping = TextWrapping.NoWrap,
+        };
+        if (isOfficial)
+        {
+            roleText.Foreground = TryAccentBrush();
+        }
+        else
+        {
+            roleText.Opacity = 0.85;
+        }
+
+        headerGrid.Children.Add(roleText);
+
+        if (showTimestamp && message.CreatedAt.Year > 2000)
+        {
+            var timeText = new TextBlock
+            {
+                Text = message.CreatedAt.ToLocalTime().ToString("g"),
+                FontSize = 10.5,
+                Opacity = 0.6,
+                Margin = new Thickness(8, 0, 0, 0),
+            };
+            Grid.SetColumn(timeText, 1);
+            headerGrid.Children.Add(timeText);
+        }
+
+        var bodyText = new TextBlock
+        {
+            Text = message.Content,
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12.5,
+            Margin = new Thickness(0, 3, 0, 0),
+        };
+
+        var bubbleStack = new StackPanel();
+        bubbleStack.Children.Add(headerGrid);
+        bubbleStack.Children.Add(bodyText);
+
+        return new Border
+        {
+            Padding = new Thickness(10, 8, 10, 8),
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            Background = TryThemeBrush("CardBackgroundFillColorSecondaryBrush"),
+            BorderBrush = TryThemeBrush("CardStrokeColorDefaultBrush"),
+            Child = bubbleStack,
+        };
     }
 
     private string StatusText(string status)
@@ -518,26 +900,12 @@ public sealed partial class SettingsWindow
         };
     }
 
-    private static Brush? TryAccentBrush()
-    {
-        if (Application.Current?.Resources.TryGetValue("AccentTextFillColorPrimaryBrush", out object brush) == true)
-        {
-            return brush as Brush;
-        }
-
-        return null;
-    }
+    private Brush? TryAccentBrush() =>
+        NeutralInteractionBrush.ResolveThemedResource("AccentTextFillColorPrimaryBrush", SettingsRoot);
 
     // Same lookups as the nested snapshot rows in SettingsWindow.xaml: the
     // notice/reply borders were declared with thickness+radius but no brushes,
     // so they never actually rendered a box.
-    private static Brush? TryThemeBrush(string key)
-    {
-        if (Application.Current?.Resources.TryGetValue(key, out object brush) == true)
-        {
-            return brush as Brush;
-        }
-
-        return null;
-    }
+    private Brush? TryThemeBrush(string key) =>
+        NeutralInteractionBrush.ResolveThemedResource(key, SettingsRoot);
 }

@@ -1,3 +1,4 @@
+using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using DeskBox.Contracts;
 using DeskBox.Models;
@@ -6,7 +7,7 @@ namespace DeskBox.Features.Music;
 
 /// <summary>
 /// Music-section settings editor. Owns the section's XAML binding surface
-/// (display mode combo and the two presentation toggles): reads project
+/// (display mode combo, presentation toggles, and synchronized lyrics options): reads project
 /// through the read snapshot of <see cref="IFeatureWidgetsSettings"/>, user
 /// edits write through the same coordinator ports the legacy shell used,
 /// and external refresh paths (settings broadcasts, feature-card default
@@ -38,18 +39,49 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
         "Settings.Music.DisplayMode.RecordHorizontal"
     ];
 
+    private static readonly string[] SpectrumStyles =
+    [
+        MusicSpectrumStyles.Auto,
+        MusicSpectrumStyles.SymmetricWave,
+        MusicSpectrumStyles.WaveformScrub,
+        MusicSpectrumStyles.PeakHoldBars,
+        MusicSpectrumStyles.AuroraSilk,
+        MusicSpectrumStyles.MatrixLed,
+        MusicSpectrumStyles.VinylRadialHalo,
+        MusicSpectrumStyles.Off
+    ];
+
+    private static readonly string[] SpectrumStyleNameKeys =
+    [
+        "Settings.Music.SpectrumStyle.Auto",
+        "Settings.Music.SpectrumStyle.SymmetricWave",
+        "Settings.Music.SpectrumStyle.WaveformScrub",
+        "Settings.Music.SpectrumStyle.PeakHoldBars",
+        "Settings.Music.SpectrumStyle.AuroraSilk",
+        "Settings.Music.SpectrumStyle.MatrixLed",
+        "Settings.Music.SpectrumStyle.VinylRadialHalo",
+        "Settings.Music.SpectrumStyle.Off"
+    ];
+
     private readonly IFeatureWidgetsSettings _settings;
     private readonly Func<string, string> _localize;
+    private readonly Func<IReadOnlyList<DetectedPlayerLyricsCache>>? _detectLocalLyricsCaches;
     private bool _isSyncingPresentation;
     private string[]? _cachedDisplayModeNames;
+    private string[]? _cachedSpectrumStyleNames;
     private string _displayMode = MusicDisplayModes.Auto;
+    private string _spectrumStyle = MusicSpectrumStyles.Auto;
+    private DetectedLyricsPlayerKind[]? _lastAutoDetectedPlayers;
+    private bool _lastAutoDetectFoundNone;
 
     public MusicSettingsViewModel(
         IFeatureWidgetsSettings settings,
-        Func<string, string> localize)
+        Func<string, string> localize,
+        Func<IReadOnlyList<DetectedPlayerLyricsCache>>? detectLocalLyricsCaches = null)
     {
         _settings = settings;
         _localize = localize;
+        _detectLocalLyricsCaches = detectLocalLyricsCaches;
         SyncPresentation();
     }
 
@@ -84,6 +116,121 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
         {
             _settings.SetMusicHideTimelineWhenUnavailable(value);
         }
+    }
+
+    [ObservableProperty]
+    public partial bool ShowLyrics { get; set; } = true;
+
+    partial void OnShowLyricsChanged(bool value)
+    {
+        if (!_isSyncingPresentation)
+        {
+            _settings.SetMusicShowLyrics(value);
+        }
+    }
+
+    [ObservableProperty]
+    public partial bool ShowCapsuleLyrics { get; set; } = true;
+
+    partial void OnShowCapsuleLyricsChanged(bool value)
+    {
+        if (!_isSyncingPresentation)
+        {
+            _settings.SetMusicShowCapsuleLyrics(value);
+        }
+    }
+
+    [ObservableProperty]
+    public partial string LocalLyricsFolder { get; set; } = string.Empty;
+
+    partial void OnLocalLyricsFolderChanged(string value)
+    {
+        if (!_isSyncingPresentation)
+        {
+            _settings.SetMusicLocalLyricsFolder(value);
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                ClearAutoDetectStatus();
+            }
+        }
+
+        OnPropertyChanged(nameof(HasLocalLyricsFolder));
+        OnPropertyChanged(nameof(LocalLyricsFolderDisplayText));
+    }
+
+    public bool HasLocalLyricsFolder => !string.IsNullOrWhiteSpace(LocalLyricsFolder);
+
+    public string LocalLyricsFolderDisplayText => HasLocalLyricsFolder
+        ? LocalLyricsFolder
+        : _localize("Settings.Music.LocalLyricsFolder.Unset");
+
+    [ObservableProperty]
+    public partial string AutoDetectStatusText { get; set; } = string.Empty;
+
+    partial void OnAutoDetectStatusTextChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasAutoDetectStatusText));
+    }
+
+    public bool HasAutoDetectStatusText => !string.IsNullOrWhiteSpace(AutoDetectStatusText);
+
+    public int AutoDetectLocalLyricsFolders(
+        Func<IReadOnlyList<DetectedPlayerLyricsCache>>? detector = null)
+    {
+        IReadOnlyList<DetectedPlayerLyricsCache> detected =
+            detector?.Invoke() ?? _detectLocalLyricsCaches?.Invoke() ?? [];
+        if (detected.Count == 0)
+        {
+            _lastAutoDetectedPlayers = null;
+            _lastAutoDetectFoundNone = true;
+            AutoDetectStatusText = _localize("Settings.Music.LocalLyricsFolder.AutoDetect.None");
+            return 0;
+        }
+
+        string merged = LocalLyricsFolder;
+        var distinctPlayers = new List<DetectedLyricsPlayerKind>(3);
+        for (int i = 0; i < detected.Count; i++)
+        {
+            merged = LocalLyricsFolderList.Append(merged, detected[i].FolderPath);
+            if (!distinctPlayers.Contains(detected[i].Player))
+            {
+                distinctPlayers.Add(detected[i].Player);
+            }
+        }
+
+        LocalLyricsFolder = merged;
+        _lastAutoDetectedPlayers = distinctPlayers.ToArray();
+        _lastAutoDetectFoundNone = false;
+        AutoDetectStatusText = FormatDetectedPlayersStatus(_lastAutoDetectedPlayers);
+        return detected.Count;
+    }
+
+    public void ClearAutoDetectStatus()
+    {
+        _lastAutoDetectedPlayers = null;
+        _lastAutoDetectFoundNone = false;
+        AutoDetectStatusText = string.Empty;
+    }
+
+    private string FormatDetectedPlayersStatus(DetectedLyricsPlayerKind[] players)
+    {
+        var names = new string[players.Length];
+        for (int i = 0; i < players.Length; i++)
+        {
+            string key = players[i] switch
+            {
+                DetectedLyricsPlayerKind.QqMusic => "Settings.Music.LocalLyricsFolder.Player.QqMusic",
+                DetectedLyricsPlayerKind.KuGouMusic => "Settings.Music.LocalLyricsFolder.Player.KuGou",
+                _ => "Settings.Music.LocalLyricsFolder.Player.NetEase"
+            };
+            names[i] = _localize(key);
+        }
+
+        string joined = string.Join(" / ", names);
+        string template = _localize("Settings.Music.LocalLyricsFolder.AutoDetect.Found");
+        return template.Contains("{0}", StringComparison.Ordinal)
+            ? string.Format(CultureInfo.CurrentCulture, template, joined)
+            : $"{template} {joined}";
     }
 
     public string DisplayMode
@@ -124,6 +271,54 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
         }
     }
 
+    public string SpectrumStyle
+    {
+        get => _spectrumStyle;
+        set
+        {
+            if (!SetProperty(ref _spectrumStyle, value))
+            {
+                return;
+            }
+
+            if (!_isSyncingPresentation)
+            {
+                _settings.SetMusicSpectrumStyle(value);
+            }
+
+            OnPropertyChanged(nameof(IsSpectrumEnabled));
+        }
+    }
+
+    public bool IsSpectrumEnabled =>
+        !string.Equals(SpectrumStyle, MusicSpectrumStyles.Off, StringComparison.Ordinal);
+
+    [ObservableProperty]
+    public partial bool SpectrumLiveAudioCapture { get; set; } = false;
+
+    partial void OnSpectrumLiveAudioCaptureChanged(bool value)
+    {
+        if (!_isSyncingPresentation)
+        {
+            _settings.SetMusicSpectrumLiveAudioCapture(value);
+        }
+    }
+
+    public IReadOnlyList<SettingsOption> AvailableSpectrumStyleOptions
+    {
+        get
+        {
+            _cachedSpectrumStyleNames ??= SpectrumStyleNameKeys.Select(key => _localize(key)).ToArray();
+            var options = new SettingsOption[SpectrumStyles.Length];
+            for (int index = 0; index < SpectrumStyles.Length; index++)
+            {
+                options[index] = new SettingsOption(SpectrumStyles[index], _cachedSpectrumStyleNames[index]);
+            }
+
+            return options;
+        }
+    }
+
     /// <summary>
     /// Re-projects the persisted music presentation state onto the binding
     /// surface without writing back. Called on construction, settings
@@ -138,11 +333,24 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
             UseArtworkBackdrop = snapshot.UseArtworkBackdrop;
             EnableCoverHoverMotion = snapshot.EnableCoverHoverMotion;
             DisplayMode = snapshot.DisplayMode;
+            SpectrumStyle = snapshot.SpectrumStyle;
+            SpectrumLiveAudioCapture = snapshot.SpectrumLiveAudioCapture;
             HideTimelineWhenUnavailable = snapshot.HideTimelineWhenUnavailable;
+            ShowLyrics = snapshot.ShowLyrics;
+            ShowCapsuleLyrics = snapshot.ShowCapsuleLyrics;
+            LocalLyricsFolder = snapshot.LocalLyricsFolder ?? string.Empty;
         }
         finally
         {
             _isSyncingPresentation = false;
+        }
+
+        OnPropertyChanged(nameof(HasLocalLyricsFolder));
+        OnPropertyChanged(nameof(LocalLyricsFolderDisplayText));
+        OnPropertyChanged(nameof(IsSpectrumEnabled));
+        if (!HasLocalLyricsFolder && _lastAutoDetectedPlayers is not null)
+        {
+            ClearAutoDetectStatus();
         }
     }
 
@@ -153,6 +361,33 @@ public sealed partial class MusicSettingsViewModel : ObservableObject
     public void RefreshLocalization()
     {
         _cachedDisplayModeNames = null;
-        OnPropertyChanged(nameof(AvailableDisplayModeOptions));
+        _cachedSpectrumStyleNames = null;
+        string prevDisplayMode = DisplayMode;
+        string prevSpectrumStyle = SpectrumStyle;
+        _isSyncingPresentation = true;
+        try
+        {
+            OnPropertyChanged(nameof(AvailableDisplayModeOptions));
+            OnPropertyChanged(nameof(AvailableSpectrumStyleOptions));
+            DisplayMode = prevDisplayMode;
+            SpectrumStyle = prevSpectrumStyle;
+            OnPropertyChanged(nameof(DisplayMode));
+            OnPropertyChanged(nameof(SpectrumStyle));
+            OnPropertyChanged(nameof(IsSpectrumEnabled));
+        }
+        finally
+        {
+            _isSyncingPresentation = false;
+        }
+
+        OnPropertyChanged(nameof(LocalLyricsFolderDisplayText));
+        if (_lastAutoDetectedPlayers is { Length: > 0 })
+        {
+            AutoDetectStatusText = FormatDetectedPlayersStatus(_lastAutoDetectedPlayers);
+        }
+        else if (_lastAutoDetectFoundNone)
+        {
+            AutoDetectStatusText = _localize("Settings.Music.LocalLyricsFolder.AutoDetect.None");
+        }
     }
 }

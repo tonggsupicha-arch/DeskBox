@@ -12,6 +12,11 @@ public static class ManagedDropActions
     public const string Copy = "Copy";
     public const string Move = "Move";
     public const string FollowWindows = "FollowWindows";
+
+    public static bool IsValid(string? action) =>
+        string.Equals(action, Move, StringComparison.Ordinal) ||
+        string.Equals(action, Copy, StringComparison.Ordinal) ||
+        string.Equals(action, FollowWindows, StringComparison.Ordinal);
 }
 
 /// <summary>
@@ -88,4 +93,14 @@ public interface IManagedStorageSettings
     /// Writes whether the post-drop receipt hint is shown.
     /// </summary>
     bool SetDragOutResultHintEnabled(bool enabled);
+
+    bool ReadSyncMappedWidgetShortcuts() => true;
+
+    bool SetSyncMappedWidgetShortcuts(bool enabled) => false;
+
+    string ReadEffectiveCustomWidgetExportRootPath() => string.Empty;
+
+    bool IsCustomWidgetExportRootCustomized() => false;
+
+    string SetCustomWidgetExportRootPath(string? path) => string.Empty;
 }

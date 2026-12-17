@@ -58,7 +58,8 @@ internal static class ShellContextMenuProxy
         string Path,
         int ScreenX,
         int ScreenY,
-        string? RenameLabel);
+        string? RenameLabel,
+        TaskCompletionSource<MenuResult>? Completion = null);
 
     internal const int InvokedExitCode = 0;
     internal const int CancelledExitCode = 2;
@@ -76,6 +77,7 @@ internal static class ShellContextMenuProxy
     private static readonly TimeSpan BuildTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan InteractionTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan TerminationTimeout = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan ServerIdleTimeout = TimeSpan.FromSeconds(90);
     // Encoding.UTF8 emits a byte order mark on the first write to a child's
     // stdin; the native parser then discards that command as handler noise.
     private static readonly Encoding ProtocolEncoding =
@@ -85,8 +87,11 @@ internal static class ShellContextMenuProxy
     private static readonly object s_pendingGate = new();
     private static PendingRequest? s_pendingRequest;
     private static int s_menuInFlight;
+    private static long s_lastMenuCompletedTick;
     private static int s_serverGeneration;
-    private static ProxyServer? s_server;
+    private static volatile ProxyServer? s_server;
+    private static readonly object s_idleTimerGate = new();
+    private static Timer? s_idleTimer;
 
     static ShellContextMenuProxy()
     {
@@ -103,6 +108,32 @@ internal static class ShellContextMenuProxy
     /// is process-global on purpose: only one native menu may be open at a time.
     /// </summary>
     internal static bool IsMenuRoundInFlight => Volatile.Read(ref s_menuInFlight) != 0;
+
+    /// <summary>
+    /// True within a short grace window after a native menu round finishes so
+    /// deferred keyboard-input activation (e.g. host-owned custom rename or
+    /// one-shot fallback exit) is not dropped as an unsolicited foreground move.
+    /// </summary>
+    internal static bool WasMenuRoundRecentlyActive(int graceWindowMs = 500) =>
+        IsMenuRoundInFlight ||
+        IsWithinPostMenuGraceWindow(
+            Volatile.Read(ref s_lastMenuCompletedTick),
+            Environment.TickCount64,
+            graceWindowMs);
+
+    internal static bool IsWithinPostMenuGraceWindow(
+        long lastCompletedTick,
+        long nowTick,
+        int graceWindowMs = 500)
+    {
+        if (lastCompletedTick == 0 || graceWindowMs <= 0)
+        {
+            return false;
+        }
+
+        long elapsed = nowTick - lastCompletedTick;
+        return elapsed >= 0 && elapsed <= graceWindowMs;
+    }
 
     /// <param name="renameLabel">
     /// Localized label for the host-owned rename entry the proxy appends to
@@ -138,25 +169,45 @@ internal static class ShellContextMenuProxy
             // activation, so the open menu cannot notice this click through the
             // usual foreground change: close it explicitly and remember the
             // request, so the new menu opens as soon as the old one is gone.
+            // Each queued request carries its own TaskCompletionSource so its
+            // MenuResult (e.g. CustomRename) returns to the caller that clicked
+            // THAT item instead of leaking back into the earlier caller's loop.
+            var queuedCompletion = new TaskCompletionSource<MenuResult>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            PendingRequest? superseded;
             lock (s_pendingGate)
             {
+                superseded = s_pendingRequest;
                 s_pendingRequest = new PendingRequest(
                     normalizedPath,
                     screenX,
                     screenY,
-                    normalizedLabel);
+                    normalizedLabel,
+                    queuedCompletion);
             }
 
+            superseded?.Completion?.TrySetResult(MenuResult.Cancelled);
             CancelOpenMenu();
-            return MenuResult.Cancelled;
+            return await queuedCompletion.Task;
         }
 
+        MenuResult? initialResult = null;
         try
         {
+            CancelIdleShutdownTimer();
             var current = new PendingRequest(normalizedPath, screenX, screenY, normalizedLabel);
             while (true)
             {
                 MenuResult result = await ShowOneRequestAsync(current);
+                if (current.Completion is { } completion)
+                {
+                    completion.TrySetResult(result);
+                }
+                else
+                {
+                    initialResult = result;
+                }
+
                 PendingRequest? next;
                 lock (s_pendingGate)
                 {
@@ -166,7 +217,7 @@ internal static class ShellContextMenuProxy
 
                 if (next is null)
                 {
-                    return result;
+                    return initialResult ?? result;
                 }
 
                 current = next.Value;
@@ -174,10 +225,19 @@ internal static class ShellContextMenuProxy
         }
         finally
         {
-            Interlocked.Exchange(ref s_menuInFlight, 0);
+            PendingRequest? abandoned;
             lock (s_pendingGate)
             {
+                abandoned = s_pendingRequest;
                 s_pendingRequest = null;
+            }
+
+            abandoned?.Completion?.TrySetResult(MenuResult.Cancelled);
+            Volatile.Write(ref s_lastMenuCompletedTick, Environment.TickCount64);
+            Interlocked.Exchange(ref s_menuInFlight, 0);
+            if (s_server is { HasExited: false })
+            {
+                ArmIdleShutdownTimer();
             }
         }
     }
@@ -241,11 +301,52 @@ internal static class ShellContextMenuProxy
         return fallback.Result;
     }
 
-    /// <summary>
-    /// Starts the native server (if needed) and builds one throwaway menu so
-    /// third-party handler DLLs are warm before the user's first right-click.
-    /// Failures are silent: the first real menu pays the cold cost instead.
-    /// </summary>
+    internal static void Shutdown()
+    {
+        CancelOpenMenu();
+        if (s_serverGate.Wait(TimeSpan.FromMilliseconds(250)))
+        {
+            try
+            {
+                DisposeServer();
+            }
+            finally
+            {
+                s_serverGate.Release();
+            }
+        }
+        else
+        {
+            DisposeServer();
+        }
+    }
+
+    internal static void ShutdownIdleServerIfInactive()
+    {
+        if (IsMenuRoundInFlight || s_server is null)
+        {
+            return;
+        }
+
+        if (!s_serverGate.Wait(0))
+        {
+            return;
+        }
+
+        try
+        {
+            if (!IsMenuRoundInFlight && s_server is not null)
+            {
+                App.LogVerbose("[ShellContextMenuProxy] Shutting down idle server during hidden cleanup");
+                DisposeServer();
+            }
+        }
+        finally
+        {
+            s_serverGate.Release();
+        }
+    }
+
     public static void Prewarm()
     {
         _ = Task.Run(async () =>
@@ -255,6 +356,7 @@ internal static class ShellContextMenuProxy
                 await s_serverGate.WaitAsync();
                 try
                 {
+                    CancelIdleShutdownTimer();
                     ProxyServer server = await EnsureServerAsync();
                     await server.SendCommandAsync("warmup", StartupTimeout);
                     ProtocolLine reply = await server.ReadProtocolLineAsync(StartupTimeout);
@@ -262,17 +364,27 @@ internal static class ShellContextMenuProxy
                         $"[ShellContextMenuProxy] Prewarm reply={reply.Kind} " +
                         $"generation={server.Generation}");
                 }
+                catch (Exception ex)
+                {
+                    // A warmup that never answered may have left the server stuck
+                    // inside a third-party handler; never reuse it. Dispose inside
+                    // s_serverGate so a concurrent menu round cannot lose its server.
+                    DisposeServer();
+                    App.Log($"[ShellContextMenuProxy] Prewarm failed: {ex.Message}");
+                }
                 finally
                 {
+                    if (!IsMenuRoundInFlight && s_server is { HasExited: false })
+                    {
+                        ArmIdleShutdownTimer();
+                    }
+
                     s_serverGate.Release();
                 }
             }
             catch (Exception ex)
             {
-                // A warmup that never answered may have left the server stuck
-                // inside a third-party handler; never reuse it.
-                DisposeServer();
-                App.Log($"[ShellContextMenuProxy] Prewarm failed: {ex.Message}");
+                App.Log($"[ShellContextMenuProxy] Prewarm gate wait failed: {ex.Message}");
             }
         });
     }
@@ -481,7 +593,7 @@ internal static class ShellContextMenuProxy
         using var process = new Process { StartInfo = startInfo };
         try
         {
-            if (!process.Start())
+            if (!StartProxyProcess(process))
             {
                 App.Log("[ShellContextMenuProxy] One-shot proxy did not start");
                 return new RoundOutcome(MenuResult.Failed, TransportFailure: false);
@@ -583,7 +695,7 @@ internal static class ShellContextMenuProxy
         startInfo.ArgumentList.Add(MenuThemeToken());
 
         var process = new Process { StartInfo = startInfo };
-        if (!process.Start())
+        if (!StartProxyProcess(process))
         {
             process.Dispose();
             throw new InvalidOperationException("Native proxy did not start");
@@ -676,6 +788,13 @@ internal static class ShellContextMenuProxy
         }
     }
 
+    private static bool StartProxyProcess(Process process)
+    {
+        using IDisposable? childScope =
+            DeskBox.Services.ProcessEnvironmentSyncService.AcquireChildLaunchContaminationScope();
+        return process.Start();
+    }
+
     private static string ResolveProxyExecutablePath() => Path.Combine(
         AppContext.BaseDirectory,
         ShellThumbnailProxy.ExecutableName);
@@ -698,8 +817,71 @@ internal static class ShellContextMenuProxy
             $"native={detail} path={path}");
     }
 
+    private static void ArmIdleShutdownTimer()
+    {
+        lock (s_idleTimerGate)
+        {
+            if (s_idleTimer is null)
+            {
+                s_idleTimer = new Timer(
+                    OnIdleShutdownTimerTick,
+                    null,
+                    ServerIdleTimeout,
+                    Timeout.InfiniteTimeSpan);
+            }
+            else
+            {
+                s_idleTimer.Change(ServerIdleTimeout, Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+
+    private static void CancelIdleShutdownTimer()
+    {
+        lock (s_idleTimerGate)
+        {
+            s_idleTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private static void OnIdleShutdownTimerTick(object? state)
+    {
+        if (IsMenuRoundInFlight)
+        {
+            ArmIdleShutdownTimer();
+            return;
+        }
+
+        if (!s_serverGate.Wait(0))
+        {
+            ArmIdleShutdownTimer();
+            return;
+        }
+
+        try
+        {
+            if (IsMenuRoundInFlight)
+            {
+                ArmIdleShutdownTimer();
+                return;
+            }
+
+            if (s_server is not null)
+            {
+                App.LogVerbose(
+                    $"[ShellContextMenuProxy] Releasing idle context-menu server generation={s_server.Generation}");
+                DisposeServer();
+            }
+        }
+        finally
+        {
+            s_serverGate.Release();
+        }
+    }
+
     private static void DisposeServer()
     {
+        CancelIdleShutdownTimer();
         s_server?.Dispose();
         s_server = null;
     }
@@ -915,11 +1097,35 @@ internal static class ShellContextMenuProxy
             {
                 if (!_process.HasExited)
                 {
-                    _process.Kill(entireProcessTree: true);
+                    // Close stdin first so a healthy server wakes its STA event
+                    // loop, flushes any safe local clipboard data, and exits
+                    // cleanly before the hard-kill fallback runs.
+                    try
+                    {
+                        _process.StandardInput.Close();
+                    }
+                    catch
+                    {
+                    }
+
+                    if (!_process.WaitForExit(200) && !_process.HasExited)
+                    {
+                        _process.Kill(entireProcessTree: true);
+                    }
                 }
             }
             catch
             {
+                try
+                {
+                    if (!_process.HasExited)
+                    {
+                        _process.Kill(entireProcessTree: true);
+                    }
+                }
+                catch
+                {
+                }
             }
 
             try

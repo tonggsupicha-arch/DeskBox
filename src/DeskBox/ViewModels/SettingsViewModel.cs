@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Collections.ObjectModel;
 using System.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -15,7 +15,7 @@ namespace DeskBox.ViewModels;
 /// <summary>
 /// ViewModel for the settings window.
 /// </summary>
-public partial class SettingsViewModel : ObservableObject, IDisposable
+public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 {
     private const string ThemeSystem = "System";
     private const string ThemeLight = "Light";
@@ -27,6 +27,7 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
     private const string CornerSquare = SettingsService.WidgetCornerPreferenceSquare;
     private const string CornerSmall = SettingsService.WidgetCornerPreferenceSmall;
     private const string CornerRound = SettingsService.WidgetCornerPreferenceRound;
+    private const string CornerLarge = SettingsService.WidgetCornerPreferenceLarge;
     private const string MaterialMica = SettingsService.WidgetMaterialTypeMica;
     private const string MaterialMicaAlt = SettingsService.WidgetMaterialTypeMicaAlt;
     private const string MaterialAcrylic = SettingsService.WidgetMaterialTypeAcrylic;
@@ -39,18 +40,15 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
     private const string BorderThin = SettingsService.WidgetBorderStyleThin;
     private const string BorderMedium = SettingsService.WidgetBorderStyleMedium;
     private const string BorderThick = SettingsService.WidgetBorderStyleThick;
-    private const string AnimationPresetGentle = "Gentle";
-    private const string AnimationPresetStandard = "Standard";
-    private const string AnimationPresetEmphasized = "Emphasized";
-    private const string AnimationPresetCustom = "Custom";
     private const string RepositoryUrl = "https://github.com/Tianyu199509/DeskBox";
     private const string OfficialWebsiteUrl = "https://deskbox.fun";
     private const string MicrosoftStoreProductId = "9PBZSNB4D69H";
-    private const string MicrosoftStoreCampaignId = "deskbox_about_support";
-    private const string MicrosoftStoreUrl =
-        "https://apps.microsoft.com/detail/" + MicrosoftStoreProductId + "?cid=" + MicrosoftStoreCampaignId;
-    private const string MicrosoftStoreAppUrl =
-        "ms-windows-store://pdp/?ProductId=" + MicrosoftStoreProductId + "&cid=" + MicrosoftStoreCampaignId;
+    internal static (string App, string Web) SupportBadgeStoreLinks { get; } = CreateStoreLinks("deskbox_support_badge");
+    internal static (string App, string Web) UpdatePolicyStoreLinks { get; } = CreateStoreLinks("deskbox_update_policy");
+
+    private static (string App, string Web) CreateStoreLinks(string campaignId) =>
+        ($"ms-windows-store://pdp/?ProductId={MicrosoftStoreProductId}&cid={campaignId}",
+         $"https://apps.microsoft.com/detail/{MicrosoftStoreProductId}?cid={campaignId}");
 
     private readonly SettingsService _settingsService;
     private readonly ThemeService _themeService;
@@ -118,43 +116,39 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] public partial bool AutoStart { get; set; }
     private bool _autoStartUsedFallback;
     private bool _autoStartOperationFailed;
-    // Captured before ApplyAutoStartState's first overwrite so "persisted
-    // preference was on, but the registration is gone" can be told apart
-    // from an ordinary user-off: security/cleanup tools remove the registry
-    // entry on reboot (feedback 376/481) and the switch would otherwise
-    // silently flip with no explanation.
+    private long _autoStartOperationSequence;
+    private int _autoStartMutationInFlight;
+    // Captured from persisted settings BEFORE the first live OS status probe
+    // arrives so "persisted preference was ON, but the OS registration is gone"
+    // surfaces ExternallyRemoved without misfiring when the user turns it OFF.
     private bool? _autoStartPreferenceAtLoad;
-    [ObservableProperty] public partial string SelectedAutoStartMode { get; set; } = nameof(StartupMode.Standard);
-    public object[] AvailableAutoStartModeOptions =>
-    [
-        new SettingsOption(nameof(StartupMode.Standard), _localizationService.T("Settings.AutoStart.Mode.Standard")),
-        new SettingsOption(nameof(StartupMode.ScheduledTask), _localizationService.T("Settings.AutoStart.Mode.ScheduledTask"))
-    ];
-    // Keep the choice available while off, including when Standard cannot be
-    // registered (for example an executable command longer than Run's limit).
-    // SetMode only records a preference while startup is disabled.
-    public Visibility AutoStartModeVisibility => StartupService.Current is DirectStartupService
-        ? Visibility.Visible : Visibility.Collapsed;
-    public string AutoStartStatusText => _autoStartState switch
-    {
-        StartupRegistrationState.DisabledByUser =>
-            _localizationService.T("Settings.AutoStart.WindowsDisabled"),
-        StartupRegistrationState.DisabledByTaskScheduler =>
-            _localizationService.T("Settings.AutoStart.TaskDisabled"),
-        StartupRegistrationState.Pending =>
-            _localizationService.T("Settings.AutoStart.Pending"),
-        StartupRegistrationState.Enabled when _autoStartUsedFallback =>
-            _localizationService.T("Settings.AutoStart.Fallback"),
-        _ when _autoStartOperationFailed =>
-            _localizationService.T("Settings.AutoStart.ChangeFailed"),
-        StartupRegistrationState.PathMismatch or
-        StartupRegistrationState.BlockedOrFailed =>
-            _localizationService.T("Settings.AutoStart.Failed"),
-        StartupRegistrationState.NotRegistered
-            when _autoStartPreferenceAtLoad == true =>
-            _localizationService.T("Settings.AutoStart.ExternallyRemoved"),
-        _ => string.Empty
-    };
+    public string AutoStartStatusText =>
+        ResolveAutoStartStatusKey(
+            _autoStartState,
+            _autoStartUsedFallback,
+            _autoStartOperationFailed,
+            _autoStartPreferenceAtLoad) is { } key
+            ? _localizationService.T(key)
+            : string.Empty;
+
+    internal static string? ResolveAutoStartStatusKey(
+        StartupRegistrationState state,
+        bool usedFallback,
+        bool operationFailed,
+        bool? preferenceAtLoad) =>
+        state switch
+        {
+            StartupRegistrationState.DisabledByUser => "Settings.AutoStart.WindowsDisabled",
+            StartupRegistrationState.DisabledByTaskScheduler => "Settings.AutoStart.TaskDisabled",
+            StartupRegistrationState.Pending => "Settings.AutoStart.Pending",
+            StartupRegistrationState.Enabled when usedFallback => "Settings.AutoStart.Fallback",
+            _ when operationFailed => "Settings.AutoStart.ChangeFailed",
+            StartupRegistrationState.PathMismatch or
+            StartupRegistrationState.BlockedOrFailed => "Settings.AutoStart.Failed",
+            StartupRegistrationState.NotRegistered when preferenceAtLoad == true =>
+                "Settings.AutoStart.ExternallyRemoved",
+            _ => null
+        };
     public Visibility AutoStartStatusVisibility => string.IsNullOrEmpty(AutoStartStatusText)
         ? Visibility.Collapsed : Visibility.Visible;
     public Visibility AutoStartSystemSettingsVisibility =>
@@ -164,6 +158,7 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] public partial bool AutoCheckForUpdates { get; set; } = true;
     [ObservableProperty] public partial bool ShowReleaseNotesAfterUpdate { get; set; } = true;
     [ObservableProperty] public partial bool AutoDownloadUpdates { get; set; } = true;
+    [ObservableProperty] public partial bool AutoSwitchUpdateRoute { get; set; } = true;
     [ObservableProperty] public partial bool ShowUpdateToastNotification { get; set; } = true;
     [ObservableProperty] public partial bool SilentStartup { get; set; }
     [ObservableProperty] public partial bool ShowHoverButtons { get; set; } = true;
@@ -186,7 +181,6 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         DeskBox.Features.Backup.BackupSettingsViewModel backupSettings,
         DeskBox.Contracts.IQuickCaptureSettings quickCaptureSettings,
         DeskBox.Features.QuickCapture.QuickCaptureSettingsViewModel quickCaptureSettingsEditor,
-        DeskBox.Contracts.ISearchFeatureSettings searchFeatureSettings,
         DeskBox.Features.Appearance.AppearanceSettingsViewModel appearanceSettings,
         DeskBox.Features.Capsule.CapsuleSettingsViewModel capsuleSettings,
         DeskBox.Features.Interaction.InteractionSettingsViewModel interactionSettings,
@@ -212,7 +206,6 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         _quickCaptureSettings = quickCaptureSettings;
         _quickCaptureSettingsEditor = quickCaptureSettingsEditor;
         _weatherSettings = weatherSettings;
-        _searchFeatureSettings = searchFeatureSettings;
         _appearanceSettings = appearanceSettings;
         _capsuleSettings = capsuleSettings;
         _interactionSettings = interactionSettings;
@@ -231,7 +224,7 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         _themeService = themeService;
         _localizationService = localizationService ?? new LocalizationService(settingsService);
         _widgetContentFactory = new WidgetContentFactory(_localizationService);
-        _appUpdateService = appUpdateService ?? new AppUpdateService();
+        _appUpdateService = appUpdateService ?? AppUpdateServiceFactory.Create(AppDistributionService.Current, () => settingsService.Settings.Core.AutoSwitchUpdateRoute);
         // The service owns download state so a background auto-download is
         // visible here too; the mirror skips results this VM initiated.
         _appUpdateService.DownloadProgressChanged += OnServiceDownloadProgress;
@@ -252,15 +245,15 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         _selectedLanguage = LocalizationService.NormalizeLanguageSetting(settings.Language);
 
         _useSystemAccentColor = !string.Equals(settings.AccentColorMode, ThemeService.AccentModeCustom, StringComparison.OrdinalIgnoreCase);
-        AutoStart = StartupService.IsEnabled();
-        _autoStartState = AutoStart
+        _autoStartPreferenceAtLoad = settings.Core.AutoStart;
+        AutoStart = settings.Core.AutoStart;
+        _autoStartState = settings.Core.AutoStart
             ? StartupRegistrationState.Enabled
-            : StartupService.GetState();
-        if (StartupService.Current is DirectStartupService directStartup)
-            SelectedAutoStartMode = directStartup.Mode.ToString();
+            : StartupRegistrationState.NotRegistered;
         AutoCheckForUpdates = settings.AutoCheckForUpdates;
         ShowReleaseNotesAfterUpdate = settings.ShowReleaseNotesAfterUpdate;
         AutoDownloadUpdates = settings.AutoDownloadUpdates;
+        AutoSwitchUpdateRoute = settings.Core.AutoSwitchUpdateRoute;
         ShowUpdateToastNotification = settings.ShowUpdateToastNotification;
         SilentStartup = settings.SilentStartup;
         ShowHoverButtons = settings.ShowHoverButtons;
@@ -291,15 +284,12 @@ public partial class SettingsViewModel : ObservableObject, IDisposable
         RefreshDragDropPermissionDiagnostic();
 // The managed-storage editor shows the quick-access card; project the initial
 // unknown state now and let the async refresh push the live pin state.
+// Weather nearby-city / WindowsLocation lookup is deferred until the user
+// actually opens WeatherSettings so SettingsHost startup never probes Geo-IP.
 PushQuickAccessPresentation();
-// The weather editor's suggestion list starts with the nearby popular
-// cities so the search box's dropdown is populated on first focus.
-_ = PopulateWeatherNearbyCitiesAsync();
 _ = RefreshQuickAccessStateAsync();
         _settingsService.SettingsChanged += OnSettingsChanged;
         _quickCaptureSettings.Changed += OnQuickCaptureSettingsChanged;
-        _quickCaptureSettings.DiagnosticsChanged += OnQuickCaptureClipboardDiagnosticsChanged;
-        _searchFeatureSettings.FeatureChanged += OnSearchFeatureChanged;
         _themeService.AppearanceChanged += OnAppearanceChanged;
         _localizationService.LanguageChanged += OnLanguageChanged;
 
@@ -343,7 +333,6 @@ _ = RefreshQuickAccessStateAsync();
         _appearanceSettings.AppearanceValueCommitted += OnAppearanceValueCommitted;
         _appearanceSettings.TextSizeCommitted += OnAppearanceTextSizeCommitted;
         _appearanceSettings.LayoutDensityMarkedCustom += OnAppearanceLayoutDensityMarkedCustom;
-        _appearanceSettings.AnimationPresetApplied += OnAppearanceAnimationPresetApplied;
         _appearanceSettings.ThemeUserChanged += OnAppearanceThemeUserChanged;
         _appearanceSettings.TrayIconStyleUserChanged += OnAppearanceTrayIconStyleUserChanged;
         _appearanceSettings.AccentColorSourceUserChanged += OnAppearanceAccentColorSourceUserChanged;
@@ -356,8 +345,26 @@ _ = RefreshQuickAccessStateAsync();
         // the explicit widget-group presentation notification and rebuilds
         // the pushed existing-groups / override projections.
         _groupNavigationSettings.PresentationUserChanged += OnGroupNavigationPresentationUserChanged;
+        _appActions.AutoStartStateChanged += OnStartupServiceStateChanged;
+        _ = RefreshAutoStartStateAsync();
         NotifyExistingWidgetGroupPropertiesChanged();
         NotifyCapsuleOverridePropertiesChanged();
+    }
+
+    private void OnStartupServiceStateChanged()
+    {
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        DeskBox.Platform.UiDispatch.RunOrDefer(() =>
+        {
+            if (!_isDisposed)
+            {
+                RefreshAutoStartState();
+            }
+        });
     }
 
     [RelayCommand]
@@ -381,13 +388,12 @@ _ = RefreshQuickAccessStateAsync();
         _updateOperationCts?.Cancel();
         _updateOperationCts?.Dispose();
         _quickCaptureSettings.Changed -= OnQuickCaptureSettingsChanged;
-        _quickCaptureSettings.DiagnosticsChanged -= OnQuickCaptureClipboardDiagnosticsChanged;
-        _searchFeatureSettings.FeatureChanged -= OnSearchFeatureChanged;
 
         _settingsService.SettingsChanged -= OnSettingsChanged;
         _themeService.AppearanceChanged -= OnAppearanceChanged;
         _localizationService.LanguageChanged -= OnLanguageChanged;
         _weatherSettings.AutoLocationUserChanged -= OnWeatherAutoLocationUserChanged;
+        _appActions.AutoStartStateChanged -= OnStartupServiceStateChanged;
         // Cancel the live city search; its owning invocation disposes the
         // source in its own finally once it unwinds on the canceled token
         // (the field is only non-null while a search invocation runs).

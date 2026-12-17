@@ -432,11 +432,11 @@ public sealed class FileSurfaceParityContractTests
             externalFeedback,
             StringComparison.Ordinal);
         Assert.Contains(
-            "SuppressExternalDragOperationBadge(e);",
+            "SuppressExternalDragOperationBadge(e, HasActiveHostShellDragWindow());",
             externalFeedback,
             StringComparison.Ordinal);
         Assert.Contains(
-            "private static void SuppressExternalDragOperationBadge(DragEventArgs e)",
+            "private static void SuppressExternalDragOperationBadge(DragEventArgs e, bool hasShellVisual)",
             surface,
             StringComparison.Ordinal);
         Assert.Contains(
@@ -448,7 +448,7 @@ public sealed class FileSurfaceParityContractTests
             surface,
             StringComparison.Ordinal);
         Assert.Contains(
-            "e.DragUIOverride.IsContentVisible = false;",
+            "e.DragUIOverride.IsContentVisible = !hasShellVisual;",
             surface,
             StringComparison.Ordinal);
         Assert.DoesNotContain("GetSurfaceDropCaption", surface, StringComparison.Ordinal);
@@ -462,7 +462,7 @@ public sealed class FileSurfaceParityContractTests
             itemVisuals,
             StringComparison.Ordinal);
         Assert.Contains(
-            "SuppressExternalDragOperationBadge(e);",
+            "SuppressExternalDragOperationBadge(e, ",
             itemVisuals,
             StringComparison.Ordinal);
         Assert.DoesNotContain(
@@ -571,20 +571,12 @@ public sealed class FileSurfaceParityContractTests
             "src/DeskBox/Controls/FileItemSurface.xaml.cs"));
 
         Assert.Contains("ListItemDetailVisibility", xaml, StringComparison.Ordinal);
-        Assert.Contains("ShowFileItemPathTooltips", xaml, StringComparison.Ordinal);
-        Assert.Equal(
-            1,
-            xaml.Split(
-                "Text=\"{Binding FullPath}\"",
-                StringSplitOptions.None).Length - 1);
-        Assert.Contains(
-            "Visibility=\"{x:Bind ActivityStatusVisibility, Mode=OneWay}\"",
-            xaml,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "Visibility=\"{x:Bind PathTooltipVisibility, Mode=OneWay}\"",
-            xaml,
-            StringComparison.Ordinal);
+        Assert.DoesNotContain("<ToolTipService.ToolTip>", xaml, StringComparison.Ordinal);
+        Assert.Contains("ShowFileItemPathTooltips", source, StringComparison.Ordinal);
+        Assert.Contains("FullPath", source, StringComparison.Ordinal);
+        Assert.Contains("ActivityStatusVisibility", source, StringComparison.Ordinal);
+        Assert.Contains("PathTooltipVisibility", source, StringComparison.Ordinal);
+        Assert.Contains("ToolTipService.SetToolTip(", source, StringComparison.Ordinal);
         Assert.DoesNotContain("PathOnlyTooltipVisibility", source, StringComparison.Ordinal);
         Assert.Contains(
             "DataContextChanged += FileItemSurface_DataContextChanged",
@@ -660,6 +652,9 @@ public sealed class FileSurfaceParityContractTests
         string source = File.ReadAllText(Path.Combine(
             root,
             "src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs"));
+        string win10ShellDrag = File.ReadAllText(Path.Combine(
+            root,
+            "src/DeskBox/Controls/WidgetContents/FileSurfaceContent.Win10ShellDrag.cs"));
         string itemVisuals = File.ReadAllText(Path.Combine(
             root,
             "src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ItemVisuals.cs"));
@@ -675,9 +670,9 @@ public sealed class FileSurfaceParityContractTests
         string stackPopover = File.ReadAllText(Path.Combine(
             root,
             "src/DeskBox/Controls/WidgetContents/FileSurfaceContent.StackPopover.cs"));
-        string stackPopoverRenameWindow = File.ReadAllText(Path.Combine(
+        Assert.False(File.Exists(Path.Combine(
             root,
-            "src/DeskBox/Views/StackPopoverInlineRenameWindow.cs"));
+            "src/DeskBox/Views/StackPopoverInlineRenameWindow.cs")));
         string stackPopoverHostWindow = File.ReadAllText(Path.Combine(
             root,
             "src/DeskBox/Views/StackPopoverHostWindow.cs"));
@@ -795,7 +790,11 @@ public sealed class FileSurfaceParityContractTests
             stackPopoverHostWindow,
             StringComparison.Ordinal);
         Assert.Contains(
-            "_neutralBackdrop ??= new DesktopAcrylicBackdrop()",
+            "!followMaterialStyle && WindowsCompatibilityService.SupportsDesktopAcrylic",
+            stackPopoverHostWindow,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "_backdropElement.SystemBackdrop = _materialBackdrop",
             stackPopoverHostWindow,
             StringComparison.Ordinal);
         Assert.DoesNotContain(
@@ -975,16 +974,28 @@ public sealed class FileSurfaceParityContractTests
             "_stackPopoverTitleEditor",
             stackPopover,
             StringComparison.Ordinal);
-        Assert.Contains(
-            "new StackPopoverInlineRenameWindow(",
+        Assert.DoesNotContain(
+            "StackPopoverInlineRenameWindow",
             stackPopover,
             StringComparison.Ordinal);
         Assert.Contains(
-            "ResolveStackPopoverTitleEditorBounds(",
+            "titleHost.Children.Add(titleEditor);",
             stackPopover,
             StringComparison.Ordinal);
         Assert.Contains(
-            "editorWindow.ShowAndFocus(",
+            "ActivateStackPopoverInput();",
+            stackPopover,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "host.ActivateInput(",
+            stackPopover,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "InlineEditorFocus.FocusWhenLoaded(",
+            stackPopover,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "static editor => editor.SelectAll()",
             stackPopover,
             StringComparison.Ordinal);
         Assert.Contains(
@@ -996,47 +1007,10 @@ public sealed class FileSurfaceParityContractTests
             stackPopover,
             StringComparison.Ordinal);
         Assert.Contains(
-            "class StackPopoverInlineRenameWindow : Window",
-            stackPopoverRenameWindow,
-            StringComparison.Ordinal);
-        // The borderless presenter is applied through the shared degrading
-        // helper: early-logon sessions reject these windowing calls outright.
-        Assert.Contains(
-            "WindowShellState.TryApplyBorderlessOverlappedPresenter(_appWindow);",
-            stackPopoverRenameWindow,
-            StringComparison.Ordinal);
-        Assert.Contains(
             "presenter.SetBorderAndTitleBar(false, false)",
             File.ReadAllText(Path.Combine(
                 root,
                 "src/DeskBox/Helpers/WindowShellState.cs")),
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "extendedStyle &= ~Win32Helper.WS_EX_NOACTIVATE",
-            stackPopoverRenameWindow,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "Activate();",
-            stackPopoverRenameWindow,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "Win32Helper.SetForegroundWindow(WindowHandle)",
-            stackPopoverRenameWindow,
-            StringComparison.Ordinal);
-        // The editor focuses through InlineEditorFocus: the freshly created
-        // window content is not focusable until its first layout pass, and a
-        // bare Focus call at this point fails silently.
-        Assert.Contains(
-            "InlineEditorFocus.FocusWhenLoaded(",
-            stackPopoverRenameWindow,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "static editor => editor.SelectAll()",
-            stackPopoverRenameWindow,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "WindowShellState.TryHideFromSwitchers(_appWindow);",
-            stackPopoverRenameWindow,
             StringComparison.Ordinal);
         Assert.Contains(
             "appWindow.IsShownInSwitchers = false;",
@@ -1187,8 +1161,12 @@ public sealed class FileSurfaceParityContractTests
             source,
             StringComparison.Ordinal);
         Assert.Contains(
-            "ViewModel.RemoveItemsFromStack(",
+            "DetachStackItemsToSurfaceIndex(",
             source,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "ViewModel.RemoveItemsFromStack(",
+            win10ShellDrag,
             StringComparison.Ordinal);
         Assert.Contains(
             "ResolveInternalArrangementFeedbackOperation(",
@@ -1326,19 +1304,12 @@ public sealed class FileSurfaceParityContractTests
             root,
             "src/DeskBox/ViewModels/WidgetStackItem.AotBindableProperties.cs"));
 
-        int stackTemplatesStart = xaml.IndexOf(
-            "<DataTemplate x:Key=\"SurfaceFileStackIconTemplate\">",
-            StringComparison.Ordinal);
-        int stackTemplatesEnd = xaml.IndexOf(
-            "<controls:WidgetItemTemplateSelector",
-            stackTemplatesStart,
-            StringComparison.Ordinal);
-        Assert.True(stackTemplatesStart >= 0);
-        Assert.True(stackTemplatesEnd > stackTemplatesStart);
-
-        string stackTemplates = xaml.Substring(
-            stackTemplatesStart,
-            stackTemplatesEnd - stackTemplatesStart);
+        XNamespace xamlNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var templates = XDocument.Parse(xaml).Descendants()
+            .Where(element => element.Name.LocalName == "DataTemplate").ToList();
+        var icon = Assert.Single(templates, element => (string?)element.Attribute(xamlNs + "Key") == "SurfaceFileStackIconTemplate");
+        var list = Assert.Single(templates, element => (string?)element.Attribute(xamlNs + "Key") == "SurfaceFileStackListTemplate");
+        string stackTemplates = icon.ToString() + list;
         string[] rootBindingPaths = Regex.Matches(
                 stackTemplates,
                 @"\{Binding\s+([A-Za-z_][A-Za-z0-9_.]*)(?<options>[^}]*)\}")
@@ -1503,8 +1474,15 @@ public sealed class FileSurfaceParityContractTests
             source,
             StringComparison.Ordinal);
         Assert.Contains(
-            "SuppressDraggedArrivals",
+            "DesktopOutboundDropCoordinator.SuppressDesktopArrivals",
             source,
+            StringComparison.Ordinal);
+        string coordinatorSource = File.ReadAllText(Path.Combine(
+            FindRepositoryRoot(),
+            "src/DeskBox/Helpers/DesktopOutboundDropCoordinator.cs"));
+        Assert.Contains(
+            "SuppressDraggedArrivals",
+            coordinatorSource,
             StringComparison.Ordinal);
     }
 
@@ -2052,14 +2030,12 @@ public sealed class FileSurfaceParityContractTests
             "src/DeskBox/Controls/WidgetShell.xaml"));
 
         Assert.Contains("ResetDragPayloadCache();", visuals, StringComparison.Ordinal);
-        Assert.Contains("_groupFileDropFormatCached", native, StringComparison.Ordinal);
-        Assert.Equal(1, native.Split(
-            "RequiresGroupManualDropFallback(dataView)",
-            StringSplitOptions.None).Length - 1);
-        Assert.Contains(
-            "_groupFileDropFormatCached = false;",
-            native,
-            StringComparison.Ordinal);
+        // Hover pre-materialization and VK_LBUTTON auto-drop polling are permanently
+        // retired so one-shot virtual streams and right-button / swapped-button /
+        // touch-pen drags are never consumed or hijacked during hover.
+        Assert.DoesNotContain("CacheGroupFileDropAsync", native, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnsureGroupFileDropPoll", native, StringComparison.Ordinal);
+        Assert.DoesNotContain("RequiresGroupManualDropFallback", native, StringComparison.Ordinal);
         Assert.DoesNotContain("ContentDropHighlight", shell, StringComparison.Ordinal);
         Assert.DoesNotContain("ContentDropHighlight", shellXaml, StringComparison.Ordinal);
     }
@@ -2170,7 +2146,7 @@ public sealed class FileSurfaceParityContractTests
             completed,
             StringComparison.Ordinal);
         Assert.Contains(
-            "ShortcutFileLauncher.TryLaunchWithFiles(",
+            "ShortcutFileLauncher.LaunchWithFilesAsync(",
             launchOnCompletion,
             StringComparison.Ordinal);
         Assert.Contains(

@@ -1774,7 +1774,7 @@
   "QuickCapture.ClearData": "ล้างข้อมูล",
   "QuickCapture.ClearDataTitle": "ล้างข้อมูล Quick Capture หรือไม่",
   "QuickCapture.ClearDataDescription": "บันทึกและเนื้อหาที่ปักหมุดทั้งหมดจะถูกลบ สิ่งนี้ไม่สามารถยกเลิกได้",
-  "QuickCapture.ClearDataDescriptionWithCount": "บันทึก {0} และ {1} รายการล่าสุดจะถูกลบ เนื้อหาที่ปักหมุดจะถูกลบพร้อมกับบันทึก สิ่งนี้ไม่สามารถยกเลิกได้",
+  "QuickCapture.ClearDataDescriptionWithCount": "บันทึก {0} รายการจะถูกลบ เนื้อหาที่ปักหมุดจะถูกลบพร้อมกับบันทึก สิ่งนี้ไม่สามารถยกเลิกได้",
   "QuickCapture.ClearRecent": "ล้างล่าสุด",
   "QuickCapture.ClearRecentTitle": "ล้างเนื้อหาล่าสุดใช่ไหม",
   "QuickCapture.ClearRecentDescription": "บันทึกที่คัดลอกล่าสุดจะถูกลบ บันทึกและเนื้อหาที่ปักหมุดจะไม่ได้รับผลกระทบ",

@@ -21,6 +21,7 @@ public sealed class WeatherCodeMapperLocalizationTests
         "bn-BD",
         "ru-RU",
         "ko-KR",
+        "tr-TR",
         "th-TH"
     ];
 
@@ -117,6 +118,7 @@ public sealed class WeatherCodeMapperLocalizationTests
     [InlineData("ar-SA", 0, "سماء صافية")]
     [InlineData("bn-BD", 0, "পরিষ্কার আকাশ")]
     [InlineData("ru-RU", 0, "Ясное небо")]
+    [InlineData("tr-TR", 0, "Açık")]
     public void GetDescription_ReturnsLocalizedResourceText(string locale, int code, string expected)
     {
         LocalizationService localization = TestServices.CreateLocalizationService(locale);

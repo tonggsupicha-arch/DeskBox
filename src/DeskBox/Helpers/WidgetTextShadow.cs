@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -11,6 +12,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
 
 namespace DeskBox.Helpers;
@@ -57,19 +59,29 @@ namespace DeskBox.Helpers;
 /// follows the text's actual foreground (see <see cref="TextShadowPalette"/>),
 /// which covers palette modes and custom colors without extra settings.
 ///
-/// While the setting is off nothing is inserted and no composition object
-/// exists; opted-in TextBlocks are only remembered weakly so that turning
-/// the setting on can reach the ones already on screen.
+/// While the setting is off or any ancestor up to the scoped window root is
+/// collapsed, nothing is inserted and no composition object exists; opted-in
+/// elements stay dormant until both enabled and genuinely visible, and tear
+/// down their host and composition objects immediately when collapsed.
 /// </summary>
 public static class WidgetTextShadow
 {
     // Plain layout wrappers crossed between a text and its host panel.
     private const int MaxPassThroughDepth = 4;
 
+    // Bounded climb to the scoped window root so collapsed outer containers
+    // keep descendant shadows dormant without full-tree walks.
+    private const int MaxVisibilityDepth = 48;
+
     // Background opacity above which a crossed element counts as a plate.
     private const double MaxSeeThroughAlpha = 0.5;
 
+    // Effective card opacity at or above which solid/tinted plates provide full
+    // contrast without per-glyph DropShadow composition objects.
+    public const double OpaquePlateThreshold = 0.85;
+
     private static readonly ConditionalWeakTable<FrameworkElement, ShadowAttachment> Attachments = new();
+    private static readonly ConditionalWeakTable<FrameworkElement, DeferredTextPin> DeferredPins = new();
     private static readonly List<WeakReference<ShadowAttachment>> KnownAttachments = [];
     private static readonly List<WeakReference<FrameworkElement>> PendingTexts = [];
     private static int _pendingCompactionThreshold = 64;
@@ -94,6 +106,30 @@ public static class WidgetTextShadow
         bool active = enabled && !WindowsCompatibilityService.IsHighContrast;
         if (active == _isActive)
         {
+            if (active)
+            {
+                AdoptPendingTexts();
+                for (int index = KnownAttachments.Count - 1; index >= 0; index--)
+                {
+                    if (KnownAttachments[index].TryGetTarget(out ShadowAttachment? attachment))
+                    {
+                        if (!attachment.IsOutOfScope &&
+                            !attachment.IsPlacementExcluded &&
+                            attachment.Sprite is null &&
+                            attachment.Element.IsLoaded &&
+                            (attachment.VisibilityChain is not List<UIElement> watchedChain ||
+                             IsAncestorChainVisible(watchedChain)))
+                        {
+                            Sync(attachment);
+                        }
+                    }
+                    else
+                    {
+                        KnownAttachments.RemoveAt(index);
+                    }
+                }
+            }
+
             return;
         }
 
@@ -107,6 +143,11 @@ public static class WidgetTextShadow
         {
             if (KnownAttachments[index].TryGetTarget(out ShadowAttachment? attachment))
             {
+                if (active)
+                {
+                    attachment.IsPlacementExcluded = false;
+                }
+
                 Sync(attachment);
             }
             else
@@ -132,6 +173,114 @@ public static class WidgetTextShadow
     public static bool GetScope(DependencyObject obj) => (bool)obj.GetValue(ScopeProperty);
 
     public static void SetScope(DependencyObject obj, bool value) => obj.SetValue(ScopeProperty, value);
+
+    /// <summary>
+    /// Marks a scoped window root whose card plate is currently opaque enough
+    /// that per-glyph shadows are invisible overhead. Toggling back to false
+    /// adopts deferred texts and restores shadows live.
+    /// </summary>
+    public static readonly DependencyProperty PlateOpaqueProperty =
+        DependencyProperty.RegisterAttached(
+            "PlateOpaque",
+            typeof(bool),
+            typeof(WidgetTextShadow),
+            new PropertyMetadata(false, OnPlateOpaqueChanged));
+
+    public static bool GetPlateOpaque(DependencyObject obj) =>
+        (bool)obj.GetValue(PlateOpaqueProperty);
+
+    public static void SetPlateOpaque(DependencyObject obj, bool value) =>
+        obj.SetValue(PlateOpaqueProperty, value);
+
+    public static bool ShouldSuppressForOpaquePlate(
+        double effectiveWidgetOpacity,
+        string? materialType,
+        bool hasImageBackground = false)
+    {
+        if (hasImageBackground ||
+            string.Equals(materialType, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return double.IsFinite(effectiveWidgetOpacity) &&
+               effectiveWidgetOpacity >= OpaquePlateThreshold;
+    }
+
+    private static UIElement? TryResolveScopeOwner(FrameworkElement text)
+    {
+        if (text.XamlRoot?.Content is UIElement root && GetScope(root))
+        {
+            return root;
+        }
+
+        DependencyObject? current = text;
+        for (int depth = 0; depth < MaxVisibilityDepth && current is not null; depth++)
+        {
+            current = VisualTreeHelper.GetParent(current);
+            if (current is UIElement ancestor && GetScope(ancestor))
+            {
+                return ancestor;
+            }
+        }
+
+        return null;
+    }
+
+    public static bool IsActiveFor(FrameworkElement element)
+    {
+        if (!_isActive)
+        {
+            return false;
+        }
+
+        if (!element.IsLoaded)
+        {
+            return true;
+        }
+
+        return TryResolveScopeOwner(element) is UIElement scopeOwner &&
+               !GetPlateOpaque(scopeOwner);
+    }
+
+    private static bool IsScopePlateOpaque(FrameworkElement text) =>
+        text.IsLoaded &&
+        TryResolveScopeOwner(text) is UIElement scopeOwner &&
+        GetPlateOpaque(scopeOwner);
+
+    private static void OnPlateOpaqueChanged(
+        DependencyObject d,
+        DependencyPropertyChangedEventArgs e)
+    {
+        if (d is not UIElement root || !GetScope(root))
+        {
+            return;
+        }
+
+        bool isPlateOpaque = (bool)e.NewValue;
+        if (!isPlateOpaque && _isActive)
+        {
+            AdoptPendingTexts();
+        }
+
+        for (int index = KnownAttachments.Count - 1; index >= 0; index--)
+        {
+            if (KnownAttachments[index].TryGetTarget(out ShadowAttachment? attachment))
+            {
+                if (!attachment.Element.IsLoaded ||
+                    ReferenceEquals(TryResolveScopeOwner(attachment.Element), root))
+                {
+                    Sync(attachment);
+                }
+            }
+            else
+            {
+                KnownAttachments.RemoveAt(index);
+            }
+        }
+
+        ShadowSettingChanged?.Invoke();
+    }
 
     /// <summary>
     /// Whether a text element casts the widget text shadow. Set by the
@@ -179,7 +328,7 @@ public static class WidgetTextShadow
 
     private static void OnCastChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        if (d is not (TextBlock or Image))
+        if (d is not (TextBlock or Shape or Image))
         {
             return;
         }
@@ -191,7 +340,7 @@ public static class WidgetTextShadow
         }
         else if ((bool)e.NewValue)
         {
-            if (_isActive)
+            if (_isActive && !IsScopePlateOpaque(text))
             {
                 Adopt(text);
             }
@@ -200,34 +349,104 @@ public static class WidgetTextShadow
                 Defer(text);
             }
         }
+        else
+        {
+            ReleaseDeferredPin(text);
+        }
     }
 
     private static void Defer(FrameworkElement text)
     {
+        if (text.IsLoaded && TryResolveScopeOwner(text) is null)
+        {
+            return;
+        }
+
+        if (DeferredPins.TryGetValue(text, out _))
+        {
+            return;
+        }
+
+        var pin = new DeferredTextPin(text);
+        DeferredPins.Add(text, pin);
+        text.Loaded += pin.LoadedHandler;
+
         PendingTexts.Add(new WeakReference<FrameworkElement>(text));
         if (PendingTexts.Count < _pendingCompactionThreshold)
         {
             return;
         }
 
-        PendingTexts.RemoveAll(static reference => !reference.TryGetTarget(out _));
+        PendingTexts.RemoveAll(ShouldPrunePendingReference);
         _pendingCompactionThreshold = Math.Max(64, PendingTexts.Count * 2);
+    }
+
+    private static bool ShouldPrunePendingReference(WeakReference<FrameworkElement> reference)
+    {
+        if (!reference.TryGetTarget(out FrameworkElement? text))
+        {
+            return true;
+        }
+
+        if (text.IsLoaded && TryResolveScopeOwner(text) is null)
+        {
+            ReleaseDeferredPin(text);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void ReleaseDeferredPin(FrameworkElement text)
+    {
+        if (DeferredPins.TryGetValue(text, out DeferredTextPin? pin))
+        {
+            text.Loaded -= pin.LoadedHandler;
+            DeferredPins.Remove(text);
+        }
+    }
+
+    public static void CompactTrackedReferences()
+    {
+        PendingTexts.RemoveAll(ShouldPrunePendingReference);
+        PendingTexts.TrimExcess();
+        _pendingCompactionThreshold = Math.Max(64, PendingTexts.Count * 2);
+
+        KnownAttachments.RemoveAll(static reference =>
+            !reference.TryGetTarget(out ShadowAttachment? attachment) ||
+            attachment.IsOutOfScope);
+        KnownAttachments.TrimExcess();
+        _knownCompactionThreshold = Math.Max(256, KnownAttachments.Count * 2);
     }
 
     private static void AdoptPendingTexts()
     {
-        foreach (WeakReference<FrameworkElement> reference in PendingTexts)
+        for (int index = PendingTexts.Count - 1; index >= 0; index--)
         {
-            if (reference.TryGetTarget(out FrameworkElement? text) &&
-                GetCast(text) &&
-                !Attachments.TryGetValue(text, out _))
+            if (!PendingTexts[index].TryGetTarget(out FrameworkElement? text))
+            {
+                PendingTexts.RemoveAt(index);
+                continue;
+            }
+
+            if (IsScopePlateOpaque(text))
+            {
+                continue;
+            }
+
+            if (GetCast(text) && !Attachments.TryGetValue(text, out _))
             {
                 Adopt(text);
             }
+            else
+            {
+                ReleaseDeferredPin(text);
+            }
+
+            PendingTexts.RemoveAt(index);
         }
 
-        PendingTexts.Clear();
-        _pendingCompactionThreshold = 64;
+        _pendingCompactionThreshold = Math.Max(64, PendingTexts.Count * 2);
     }
 
     private static void Adopt(FrameworkElement text)
@@ -236,9 +455,17 @@ public static class WidgetTextShadow
         Attachments.AddOrUpdate(text, attachment);
         // Loaded and Unloaded can arrive out of order when an element is
         // re-parented; Sync reads IsLoaded instead of trusting the event.
-        attachment.LoadedHandler = (_, _) => Sync(attachment);
+        attachment.LoadedHandler = (_, _) =>
+        {
+            attachment.IsPlacementExcluded = false;
+            attachment.TransitionOwner = null;
+            Sync(attachment);
+        };
         text.Loaded += attachment.LoadedHandler;
         text.Unloaded += attachment.LoadedHandler;
+        // Keep a Loaded subscription throughout the handoff. Removing the last
+        // handler on an already-realized WinUI text can reset its IsLoaded flag.
+        ReleaseDeferredPin(text);
         KnownAttachments.Add(attachment.Weak);
         if (KnownAttachments.Count >= _knownCompactionThreshold)
         {
@@ -251,6 +478,36 @@ public static class WidgetTextShadow
 
     private static void Sync(ShadowAttachment attachment)
     {
+        if (attachment.IsSynchronizing)
+        {
+            attachment.NeedsSync = true;
+            return;
+        }
+
+        attachment.IsSynchronizing = true;
+        try
+        {
+            do
+            {
+                attachment.NeedsSync = false;
+                try
+                {
+                    SyncCore(attachment);
+                }
+                catch (Exception ex)
+                {
+                    HandleAttachFailure(attachment, ex);
+                }
+            } while (attachment.NeedsSync);
+        }
+        finally
+        {
+            attachment.IsSynchronizing = false;
+        }
+    }
+
+    private static void SyncCore(ShadowAttachment attachment)
+    {
         FrameworkElement text = attachment.Element;
         if (attachment.IsOutOfScope)
         {
@@ -260,144 +517,207 @@ public static class WidgetTextShadow
         if (text.IsLoaded && !attachment.IsScopeResolved)
         {
             attachment.IsScopeResolved = true;
-            if (!(text.XamlRoot?.Content is UIElement root && GetScope(root)))
+            if (TryResolveScopeOwner(text) is null)
             {
                 // Settings, dialogs and other non-widget windows: let go of
                 // the text for good instead of tracking it.
                 attachment.IsOutOfScope = true;
                 text.Loaded -= attachment.LoadedHandler;
                 text.Unloaded -= attachment.LoadedHandler;
+                UnwatchVisibility(attachment);
+                Deactivate(attachment, deferred: false);
                 return;
             }
         }
 
-        if (_isActive && GetCast(text) && text.IsLoaded)
+        bool plateOpaque = IsScopePlateOpaque(text);
+        if (!_isActive || plateOpaque || !GetCast(text) || !text.IsLoaded)
         {
-            Activate(attachment);
+            attachment.Retry.Reset();
+            attachment.TransitionOwner = null;
+            UnwatchVisibility(attachment);
+            Deactivate(attachment, deferred: text.IsLoaded == false);
             return;
         }
 
-        ReleaseComposition(attachment);
-        // Keep the host while the whole subtree is merely unloading (window
-        // hidden, content swapped out) and the text still sits where it was;
-        // the next Loaded reuses it. Otherwise take it out of the panel.
-        if (_isActive && GetCast(text) && IsHostStillInPlace(attachment))
+        if (!attachment.Retry.CanAttempt)
         {
             return;
         }
 
-        RemoveHost(attachment, deferred: text.IsLoaded == false);
+        List<UIElement> visibilityChain = EnsureVisibilityWatch(attachment);
+        if (!IsAncestorChainVisible(visibilityChain))
+        {
+            attachment.TransitionOwner = null;
+            Deactivate(attachment, deferred: false);
+            return;
+        }
+
+        if (attachment.TransitionOwner?.OpacityTransition is not null)
+        {
+            return;
+        }
+
+        if (!TryResolvePlacement(text, out Panel? panel, out List<UIElement>? chain))
+        {
+            attachment.IsPlacementExcluded = true;
+            Deactivate(attachment, deferred: false);
+            return;
+        }
+
+        attachment.TransitionOwner = null;
+        attachment.IsPlacementExcluded = false;
+        // XAML denies GetElementVisual on an element using OpacityTransition.
+        // Keep the author's transition and wait for this property to change.
+        foreach (UIElement element in chain)
+        {
+            if (element.OpacityTransition is not null)
+            {
+                Deactivate(attachment, deferred: false);
+                attachment.TransitionOwner = element;
+                TextShadowDiagnostics.SkippedTransition();
+                return;
+            }
+        }
+
+        Activate(attachment, panel, chain);
     }
 
-    private static void Activate(ShadowAttachment attachment)
+    private static void Activate(
+        ShadowAttachment attachment,
+        Panel panel,
+        List<UIElement> chain)
     {
         if (attachment.Sprite is not null)
         {
-            return;
-        }
-
-        if (!TryResolvePlacement(attachment.Element, out Panel? panel, out List<UIElement>? chain))
-        {
-            RemoveHost(attachment, deferred: false);
-            return;
-        }
-
-        try
-        {
-            if (EnsureHost(attachment, panel, chain[^1]) is not Border host)
+            if (IsHostStillInPlace(attachment))
             {
                 return;
             }
 
-            attachment.RetryAttempts = 0;
-            Visual hostVisual = ElementCompositionPreview.GetElementVisual(host);
-            Compositor compositor = hostVisual.Compositor;
-            FrameworkElement text = attachment.Element;
-
-            attachment.Chain = chain;
-            // GetAlphaMask returns the element's own mask brush: disposing it
-            // would close the element's cached mask and poison every later
-            // re-activation of the same text (group switches, recycling).
-            attachment.Mask = TryGetElementMask(text);
-            if (attachment.Mask is null)
-            {
-                throw new InvalidOperationException(
-                    $"No glyph mask available for {text.GetType().Name}.");
-            }
-            attachment.Shadow = compositor.CreateDropShadow();
-            attachment.Shadow.Mask = attachment.Mask;
-            attachment.Sprite = compositor.CreateSpriteVisual();
-            attachment.Sprite.Shadow = attachment.Shadow;
-
-            // XAML keeps hand-out Offset/Size/Opacity in sync with layout and
-            // state, so these bindings track the text without UI-thread code.
-            var offset = new StringBuilder();
-            var opacity = new StringBuilder("strength");
-            attachment.OffsetBinding = compositor.CreateExpressionAnimation();
-            attachment.OpacityBinding = compositor.CreateExpressionAnimation();
-            for (int index = 0; index < chain.Count; index++)
-            {
-                string name = "c" + index;
-                Visual visual = ElementCompositionPreview.GetElementVisual(chain[index]);
-                attachment.OffsetBinding.SetReferenceParameter(name, visual);
-                attachment.OpacityBinding.SetReferenceParameter(name, visual);
-                offset.Append(index == 0 ? string.Empty : " + ").Append(name).Append(".Offset");
-                opacity.Append(" * ").Append(name).Append(".Opacity");
-            }
-
-            offset.Append(" - host.Offset");
-            attachment.OffsetBinding.Expression = offset.ToString();
-            attachment.OffsetBinding.SetReferenceParameter("host", hostVisual);
-            attachment.Sprite.StartAnimation("Offset", attachment.OffsetBinding);
-            attachment.OpacityBinding.Expression = opacity.ToString();
-            attachment.SizeBinding = compositor.CreateExpressionAnimation("c0.Size");
-            attachment.SizeBinding.SetReferenceParameter(
-                "c0",
-                ElementCompositionPreview.GetElementVisual(text));
-            attachment.Sprite.StartAnimation("Size", attachment.SizeBinding);
-
-            WatchText(attachment);
-            ApplyEdge(attachment);
-            UpdateVisibility(attachment);
-            ElementCompositionPreview.SetElementChildVisual(host, attachment.Sprite);
+            Deactivate(attachment, deferred: false);
         }
-        catch (Exception ex)
-        {
-            App.LogVerbose($"[TextShadow] Shadow attach failed: {ex.Message}");
-            ReleaseComposition(attachment);
-            RemoveHost(attachment, deferred: false);
-            // Composition objects can be momentarily closed while a reloaded
-            // subtree settles (group tab switch reparents the whole page);
-            // retry once on the dispatcher so a transient failure does not
-            // permanently drop the shadow.
-            QueueRetry(attachment);
-        }
-    }
 
-    // Retries only cover transient composition states seen while a subtree
-    // re-loads (the group switch moves the page between presenters); a bounded
-    // count keeps a permanently failing text from churning the dispatcher.
-    private const int MaxAttachRetries = 3;
-
-    private static void QueueRetry(ShadowAttachment attachment)
-    {
-        if (attachment.RetryPending ||
-            attachment.RetryAttempts >= MaxAttachRetries ||
-            !attachment.Element.IsLoaded)
+        if (EnsureHost(attachment, panel, chain[^1]) is not Border host)
         {
             return;
         }
 
-        attachment.RetryPending = true;
-        attachment.RetryAttempts++;
-        attachment.Element.DispatcherQueue.TryEnqueue(
-            DispatcherQueuePriority.Low,
-            () =>
-            {
-                attachment.RetryPending = false;
-                Sync(attachment);
-            });
+        TextShadowDiagnostics.Attempted();
+        Visual hostVisual = ElementCompositionPreview.GetElementVisual(host);
+        Compositor compositor = hostVisual.Compositor;
+        FrameworkElement text = attachment.Element;
+
+        attachment.Chain = chain;
+        // GetAlphaMask returns the element's own mask brush: disposing it
+        // would close the element's cached mask and poison every later
+        // re-activation of the same text (group switches, recycling).
+        attachment.Mask = TryGetElementMask(text);
+        if (attachment.Mask is null)
+        {
+            throw new ShadowMaskUnavailableException();
+        }
+        attachment.Shadow = compositor.CreateDropShadow();
+        attachment.Shadow.Mask = attachment.Mask;
+        attachment.Sprite = compositor.CreateSpriteVisual();
+        attachment.Sprite.Shadow = attachment.Shadow;
+
+        // XAML keeps hand-out Offset/Size/Opacity in sync with layout and
+        // state, so these bindings track the text without UI-thread code.
+        var offset = new StringBuilder();
+        var opacity = new StringBuilder("strength");
+        attachment.OffsetBinding = compositor.CreateExpressionAnimation();
+        attachment.OpacityBinding = compositor.CreateExpressionAnimation();
+        for (int index = 0; index < chain.Count; index++)
+        {
+            string name = "c" + index;
+            Visual visual = ElementCompositionPreview.GetElementVisual(chain[index]);
+            attachment.OffsetBinding.SetReferenceParameter(name, visual);
+            attachment.OpacityBinding.SetReferenceParameter(name, visual);
+            offset.Append(index == 0 ? string.Empty : " + ").Append(name).Append(".Offset");
+            opacity.Append(" * ").Append(name).Append(".Opacity");
+        }
+
+        offset.Append(" - host.Offset");
+        attachment.OffsetBinding.Expression = offset.ToString();
+        attachment.OffsetBinding.SetReferenceParameter("host", hostVisual);
+        attachment.Sprite.StartAnimation("Offset", attachment.OffsetBinding);
+        attachment.OpacityBinding.Expression = opacity.ToString();
+        attachment.SizeBinding = compositor.CreateExpressionAnimation("c0.Size");
+        attachment.SizeBinding.SetReferenceParameter(
+            "c0",
+            ElementCompositionPreview.GetElementVisual(text));
+        attachment.Sprite.StartAnimation("Size", attachment.SizeBinding);
+
+        WatchText(attachment);
+        ApplyEdge(attachment);
+        ElementCompositionPreview.SetElementChildVisual(host, attachment.Sprite);
+
+        // Hand-out Visuals created lazily via GetElementVisual on an idle,
+        // already-arranged subtree do not synchronize Offset/Size until an
+        // arrange pass touches the elements; inserting the 0x0 host leaves
+        // child arrange rects unchanged, so dirty the chain once on attach.
+        host.InvalidateArrange();
+        for (int index = 0; index < chain.Count; index++)
+        {
+            chain[index].InvalidateArrange();
+        }
+
+        panel.InvalidateArrange();
+        attachment.Retry.Reset();
+        TextShadowDiagnostics.Attached();
     }
+
+    private static void HandleAttachFailure(ShadowAttachment attachment, Exception ex)
+    {
+        // RO_E_CLOSED is seen during reparenting. A missing glyph mask can
+        // also be transient. Other failures wait for a real lifecycle change.
+        bool retryable = ex.HResult == unchecked((int)0x80000013) ||
+            ex is ObjectDisposedException or ShadowMaskUnavailableException;
+        if (retryable && attachment.Retry.TrySchedule(out long ticket, out int delayMs))
+        {
+            TextShadowDiagnostics.Retried();
+            _ = RetryAfterDelayAsync(attachment.Weak, attachment.Retry, attachment.Element.DispatcherQueue, ticket, delayMs);
+        }
+        else
+        {
+            attachment.Retry.Stop();
+            TextShadowDiagnostics.Stopped();
+        }
+
+        Deactivate(attachment, deferred: !attachment.Element.IsLoaded);
+        if (App.IsVerboseLoggingEnabled)
+        {
+            App.LogVerbose($"[TextShadow] Shadow attach failed: {ex.Message}");
+        }
+    }
+
+    private static async Task RetryAfterDelayAsync(WeakReference<ShadowAttachment> weak,
+        ShadowAttachRetry retry, DispatcherQueue queue, long ticket, int delayMs)
+    {
+        await Task.Delay(delayMs).ConfigureAwait(false);
+        try
+        {
+            if (queue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+            {
+                if (retry.Retire(ticket) && weak.TryGetTarget(out var target))
+                {
+                    Sync(target);
+                }
+            }))
+            {
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            // A queue can close after its window unloads but before the delay ends.
+            ReportCleanupFailure(ex);
+        }
+        retry.Retire(ticket);
+    }
+
+    private sealed class ShadowMaskUnavailableException() : InvalidOperationException("The shadow mask is unavailable.");
 
     /// <summary>
     /// Climbs from the text to the nearest panel that can take an extra,
@@ -476,6 +796,9 @@ public static class WidgetTextShadow
     // Every element reports an identity MatrixTransform by default. Any other
     // transform object was put there by the app, usually to animate it, so it
     // blocks even while it still happens to be at rest.
+    // WinUI returns the default through the base Transform property. Keep
+    // its concrete projection available to CsWinRT's runtime type lookup.
+    [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(MatrixTransform))]
     private static bool IsUntransformed(Transform? transform) =>
         transform is null ||
         (transform is MatrixTransform { Matrix: var matrix } &&
@@ -537,8 +860,8 @@ public static class WidgetTextShadow
         // A 0x0 child at the panel origin changes no Grid, Canvas or
         // RelativePanel layout; the offset binding compensates for where it
         // lands, and sitting right before the anchor puts it beneath the text.
-        panel.Children.Insert(anchorIndex, host);
         attachment.Host = host;
+        panel.Children.Insert(anchorIndex, host);
         return host;
     }
 
@@ -570,9 +893,25 @@ public static class WidgetTextShadow
 
         // An unloading subtree must not have its children collection edited
         // mid-walk; the removal then waits for the dispatcher.
-        if (!deferred || !host.DispatcherQueue.TryEnqueue(() => panel.Children.Remove(host)))
+        if (!deferred || !host.DispatcherQueue.TryEnqueue(() => TryRemoveHost(panel, host)))
         {
-            panel.Children.Remove(host);
+            TryRemoveHost(panel, host);
+        }
+    }
+
+    private static void TryRemoveHost(Panel panel, Border host)
+    {
+        try { panel.Children.Remove(host); }
+        catch (Exception ex) { ReportCleanupFailure(ex); }
+    }
+
+    private static void Deactivate(ShadowAttachment attachment, bool deferred)
+    {
+        try { ReleaseComposition(attachment); }
+        finally
+        {
+            try { RemoveHost(attachment, deferred); }
+            catch (Exception ex) { ReportCleanupFailure(ex); }
         }
     }
 
@@ -581,6 +920,7 @@ public static class WidgetTextShadow
         UnwatchText(attachment);
         if (attachment.Sprite is null && attachment.Shadow is null)
         {
+            attachment.Mask = null;
             return;
         }
 
@@ -593,32 +933,184 @@ public static class WidgetTextShadow
         }
         catch (Exception ex)
         {
-            App.LogVerbose($"[TextShadow] Shadow detach failed: {ex.Message}");
+            ReportCleanupFailure(ex);
         }
         finally
         {
-            attachment.Sprite?.Dispose();
-            attachment.Shadow?.Dispose();
-            attachment.OffsetBinding?.Dispose();
-            attachment.SizeBinding?.Dispose();
-            attachment.OpacityBinding?.Dispose();
+            var sprite = attachment.Sprite;
+            var shadow = attachment.Shadow;
+            var offset = attachment.OffsetBinding;
+            var size = attachment.SizeBinding;
+            var opacity = attachment.OpacityBinding;
             attachment.Sprite = null;
             attachment.Shadow = null;
+            attachment.Mask = null;
             attachment.OffsetBinding = null;
             attachment.SizeBinding = null;
             attachment.OpacityBinding = null;
             attachment.AppliedEdge = null;
+            TryDispose(sprite);
+            TryDispose(shadow);
+            TryDispose(offset);
+            TryDispose(size);
+            TryDispose(opacity);
         }
+    }
+
+    private static void TryDispose(IDisposable? owned)
+    {
+        try { owned?.Dispose(); }
+        catch (Exception ex) { ReportCleanupFailure(ex); }
+    }
+
+    private static void TryUnregister(DependencyObject owner, DependencyProperty property, long token)
+    {
+        try { owner.UnregisterPropertyChangedCallback(property, token); }
+        catch (Exception ex) { ReportCleanupFailure(ex); }
+    }
+
+    private static void ReportCleanupFailure(Exception ex)
+    {
+        TextShadowDiagnostics.CleanupFailed();
+        if (App.IsVerboseLoggingEnabled)
+        {
+            App.LogVerbose($"[TextShadow] Cleanup failed: {ex.Message}");
+        }
+    }
+
+    private static List<UIElement> EnsureVisibilityWatch(ShadowAttachment attachment)
+    {
+        FrameworkElement text = attachment.Element;
+        if (attachment.VisibilityChain is List<UIElement> existing &&
+            IsSameVisibilityChain(existing, text))
+        {
+            return existing;
+        }
+
+        UnwatchVisibility(attachment);
+        List<UIElement> visibilityChain = BuildVisibilityChain(text);
+        long[] tokens = new long[visibilityChain.Count];
+        WeakReference<ShadowAttachment> weak = attachment.Weak;
+        DependencyPropertyChangedCallback callback = (_, _) =>
+        {
+            if (weak.TryGetTarget(out ShadowAttachment? target))
+            {
+                Sync(target);
+            }
+        };
+
+        int registered = 0;
+        try
+        {
+            for (; registered < visibilityChain.Count; registered++)
+            {
+                tokens[registered] = visibilityChain[registered].RegisterPropertyChangedCallback(
+                    UIElement.VisibilityProperty, callback);
+            }
+        }
+        catch
+        {
+            for (int index = 0; index < registered; index++)
+            {
+                TryUnregister(visibilityChain[index], UIElement.VisibilityProperty, tokens[index]);
+            }
+            throw;
+        }
+
+        attachment.VisibilityChain = visibilityChain;
+        attachment.VisibilityTokens = tokens;
+        return visibilityChain;
+    }
+
+    private static void UnwatchVisibility(ShadowAttachment attachment)
+    {
+        if (attachment.VisibilityChain is List<UIElement> chain &&
+            attachment.VisibilityTokens is long[] tokens)
+        {
+            for (int index = 0; index < chain.Count && index < tokens.Length; index++)
+            {
+                TryUnregister(chain[index], UIElement.VisibilityProperty, tokens[index]);
+            }
+        }
+
+        attachment.VisibilityChain = null;
+        attachment.VisibilityTokens = null;
+    }
+
+    private static List<UIElement> BuildVisibilityChain(FrameworkElement text)
+    {
+        UIElement? scopeRoot = TryResolveScopeOwner(text) ?? (text.XamlRoot?.Content as UIElement);
+        List<UIElement> visibilityChain = [text];
+        DependencyObject? current = text;
+        for (int depth = 0; depth < MaxVisibilityDepth && !ReferenceEquals(current, scopeRoot); depth++)
+        {
+            current = VisualTreeHelper.GetParent(current);
+            if (current is null)
+            {
+                break;
+            }
+
+            if (current is UIElement uiElement)
+            {
+                visibilityChain.Add(uiElement);
+            }
+        }
+
+        return visibilityChain;
+    }
+
+    private static bool IsSameVisibilityChain(List<UIElement> existing, FrameworkElement text)
+    {
+        if (existing.Count == 0 || !ReferenceEquals(existing[0], text))
+        {
+            return false;
+        }
+
+        UIElement? scopeRoot = TryResolveScopeOwner(text) ?? (text.XamlRoot?.Content as UIElement);
+        int index = 1;
+        DependencyObject? current = text;
+        for (int depth = 0; depth < MaxVisibilityDepth && !ReferenceEquals(current, scopeRoot); depth++)
+        {
+            current = VisualTreeHelper.GetParent(current);
+            if (current is null)
+            {
+                break;
+            }
+
+            if (current is UIElement uiElement)
+            {
+                if (index >= existing.Count || !ReferenceEquals(existing[index], uiElement))
+                {
+                    return false;
+                }
+
+                index++;
+            }
+        }
+
+        return index == existing.Count;
+    }
+
+    private static bool IsAncestorChainVisible(List<UIElement> chain)
+    {
+        for (int index = 0; index < chain.Count; index++)
+        {
+            if (chain[index].Visibility != Visibility.Visible)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static void WatchText(ShadowAttachment attachment)
     {
-        if (attachment.IsWatching || attachment.Chain is not List<UIElement> chain)
+        if (attachment.IsWatching)
         {
             return;
         }
 
-        attachment.IsWatching = true;
         FrameworkElement text = attachment.Element;
         if (text is TextBlock textBlock)
         {
@@ -626,66 +1118,36 @@ public static class WidgetTextShadow
                 TextBlock.ForegroundProperty,
                 (_, _) => ApplyEdge(attachment));
         }
+        else if (text is Shape shape)
+        {
+            attachment.ForegroundToken = shape.RegisterPropertyChangedCallback(
+                Shape.FillProperty,
+                (_, _) => ApplyEdge(attachment));
+        }
 
         // Inherited foregrounds re-resolve on a theme flip without a local
         // property change on the text itself.
         attachment.ThemeChangedHandler ??= (_, _) => ApplyEdge(attachment);
         text.ActualThemeChanged += attachment.ThemeChangedHandler;
-        attachment.VisibilityTokens = new long[chain.Count];
-        for (int index = 0; index < chain.Count; index++)
-        {
-            attachment.VisibilityTokens[index] = chain[index].RegisterPropertyChangedCallback(
-                UIElement.VisibilityProperty,
-                (_, _) => UpdateVisibility(attachment));
-        }
+        attachment.IsWatching = true;
     }
 
     private static void UnwatchText(ShadowAttachment attachment)
     {
         UnwatchBrush(attachment);
-        if (!attachment.IsWatching)
-        {
-            return;
-        }
-
-        attachment.IsWatching = false;
         FrameworkElement text = attachment.Element;
-        if (text is TextBlock textBlock)
+        if (attachment.ForegroundToken is long token)
         {
-            textBlock.UnregisterPropertyChangedCallback(
-                TextBlock.ForegroundProperty, attachment.ForegroundToken);
+            attachment.ForegroundToken = null;
+            TryUnregister(text, text is TextBlock ? TextBlock.ForegroundProperty : Shape.FillProperty, token);
         }
 
-        if (attachment.ThemeChangedHandler is not null)
+        if (attachment.IsWatching)
         {
-            text.ActualThemeChanged -= attachment.ThemeChangedHandler;
+            attachment.IsWatching = false;
+            try { text.ActualThemeChanged -= attachment.ThemeChangedHandler; }
+            catch (Exception ex) { ReportCleanupFailure(ex); }
         }
-
-        if (attachment.Chain is List<UIElement> chain && attachment.VisibilityTokens is long[] tokens)
-        {
-            for (int index = 0; index < chain.Count && index < tokens.Length; index++)
-            {
-                chain[index].UnregisterPropertyChangedCallback(UIElement.VisibilityProperty, tokens[index]);
-            }
-        }
-
-        attachment.VisibilityTokens = null;
-    }
-
-    private static void UpdateVisibility(ShadowAttachment attachment)
-    {
-        if (attachment.Sprite is not SpriteVisual sprite || attachment.Chain is not List<UIElement> chain)
-        {
-            return;
-        }
-
-        bool visible = true;
-        foreach (UIElement element in chain)
-        {
-            visible &= element.Visibility == Visibility.Visible;
-        }
-
-        sprite.IsVisible = visible;
     }
 
     /// <summary>
@@ -727,7 +1189,7 @@ public static class WidgetTextShadow
         }
 
         attachment.WatchedBrush = null;
-        brush.UnregisterPropertyChangedCallback(SolidColorBrush.ColorProperty, attachment.BrushToken);
+        TryUnregister(brush, SolidColorBrush.ColorProperty, attachment.BrushToken);
     }
 
     private static void ApplyEdge(ShadowAttachment attachment)
@@ -743,6 +1205,7 @@ public static class WidgetTextShadow
         SolidColorBrush? brush = element switch
         {
             TextBlock text => text.Foreground as SolidColorBrush,
+            Shape shape => (shape.Fill ?? shape.Stroke) as SolidColorBrush,
             // The markdown mirror Image has no foreground of its own; its
             // owner keeps the override in sync with the document's semantic
             // foreground.
@@ -779,12 +1242,13 @@ public static class WidgetTextShadow
         shadow.StartAnimation("Opacity", opacity);
     }
 
-    // TextBlock and the markdown mirror's Image are the two glyph-mask
+    // TextBlock, Shape, and the markdown mirror's Image are the glyph-mask
     // sources; RichTextBlock has no GetAlphaMask, which is why the markdown
     // body shadows through the snapshot mirror instead of its own element.
     private static CompositionBrush? TryGetElementMask(FrameworkElement element) => element switch
     {
         TextBlock text => text.GetAlphaMask(),
+        Shape shape => shape.GetAlphaMask(),
         Image image => image.GetAlphaMask(),
         _ => null
     };
@@ -807,13 +1271,19 @@ public static class WidgetTextShadow
 
         public bool IsOutOfScope { get; set; }
 
-        public bool RetryPending { get; set; }
+        public bool IsPlacementExcluded { get; set; }
 
-        public int RetryAttempts { get; set; }
+        public ShadowAttachRetry Retry { get; } = new();
+        public bool IsSynchronizing { get; set; }
+        public bool NeedsSync { get; set; }
+        public UIElement? TransitionOwner { get; set; }
+
 
         public Border? Host { get; set; }
 
         public List<UIElement>? Chain { get; set; }
+
+        public List<UIElement>? VisibilityChain { get; set; }
 
         public SpriteVisual? Sprite { get; set; }
 
@@ -831,7 +1301,7 @@ public static class WidgetTextShadow
 
         public bool IsWatching { get; set; }
 
-        public long ForegroundToken { get; set; }
+        public long? ForegroundToken { get; set; }
 
         public long[]? VisibilityTokens { get; set; }
 
@@ -840,5 +1310,41 @@ public static class WidgetTextShadow
         public SolidColorBrush? WatchedBrush { get; set; }
 
         public long BrushToken { get; set; }
+    }
+
+    /// <summary>
+    /// Pins a dormant template-expanded <see cref="FrameworkElement"/> RCW to its
+    /// native XAML lifetime via <c>Loaded</c> so <see cref="PendingTexts"/> survives
+    /// managed GCs while shadows are disabled or suppressed, while shedding
+    /// non-widget windows immediately on first load.
+    /// </summary>
+    private sealed class DeferredTextPin
+    {
+        public DeferredTextPin(FrameworkElement element)
+        {
+            Element = element;
+            LoadedHandler = OnLoaded;
+        }
+
+        public FrameworkElement Element { get; }
+
+        public RoutedEventHandler LoadedHandler { get; }
+
+        private void OnLoaded(object sender, RoutedEventArgs e)
+        {
+            if (TryResolveScopeOwner(Element) is not UIElement root)
+            {
+                ReleaseDeferredPin(Element);
+                return;
+            }
+
+            if (_isActive &&
+                !GetPlateOpaque(root) &&
+                GetCast(Element) &&
+                !Attachments.TryGetValue(Element, out _))
+            {
+                Adopt(Element);
+            }
+        }
     }
 }

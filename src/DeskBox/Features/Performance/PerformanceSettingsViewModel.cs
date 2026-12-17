@@ -30,7 +30,9 @@ public sealed partial class PerformanceSettingsViewModel : ObservableObject
     private int _selectedHiddenCacheCleanupDelaySeconds =
         PerformanceOptionKinds.CleanupAfter30Seconds;
     private int _selectedVisibleIdleCacheCleanupDelaySeconds =
-        PerformanceOptionKinds.CleanupAfter5Minutes;
+        PerformanceOptionKinds.CleanupAfter15Minutes;
+    private int _idleWorkingSetTrimDelaySeconds =
+        PerformanceOptionKinds.CleanupAfter10Seconds;
     private string _selectedPerformanceCacheBudget = PerformanceOptionKinds.CacheBudgetSmall;
     private string _selectedHiddenCacheCleanupScope =
         PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable;
@@ -101,24 +103,36 @@ public sealed partial class PerformanceSettingsViewModel : ObservableObject
         ]);
 
     public IReadOnlyList<SettingsOption> AvailableVisibleIdleCacheCleanupDelayOptions =>
-        WrapOptions(
-        [
-            CreateCleanupDelayOption(
-                PerformanceOptionKinds.CleanupAfter30Seconds,
-                "Settings.Performance.HiddenCleanup.30Seconds"),
-            CreateCleanupDelayOption(
-                PerformanceOptionKinds.CleanupAfter1Minute,
-                "Settings.Performance.HiddenCleanup.1Minute"),
-            CreateCleanupDelayOption(
-                PerformanceOptionKinds.CleanupAfter5Minutes,
-                "Settings.Performance.HiddenCleanup.5Minutes"),
-            CreateCleanupDelayOption(
-                PerformanceOptionKinds.CleanupAfter10Minutes,
-                "Settings.Performance.HiddenCleanup.10Minutes"),
-            CreateCleanupDelayOption(
-                PerformanceOptionKinds.CleanupAfter15Minutes,
-                "Settings.Performance.HiddenCleanup.15Minutes")
-        ]);
+        WrapOptions(CreateIdleDelayOptions());
+
+    // Same list as the cache cleanup combo; "Off" maps to the idle-trim switch.
+    public IReadOnlyList<SettingsOption> AvailableIdleWorkingSetTrimDelayOptions =>
+        WrapOptions(CreateIdleDelayOptions());
+
+    private SettingsOption[] CreateIdleDelayOptions() =>
+    [
+        CreateCleanupDelayOption(
+            PerformanceOptionKinds.CleanupOff,
+            "Settings.Performance.IdleDelay.Off"),
+        CreateCleanupDelayOption(
+            PerformanceOptionKinds.CleanupAfter10Seconds,
+            "Settings.Performance.VisibleIdleCleanup.10Seconds"),
+        CreateCleanupDelayOption(
+            PerformanceOptionKinds.CleanupAfter30Seconds,
+            "Settings.Performance.HiddenCleanup.30Seconds"),
+        CreateCleanupDelayOption(
+            PerformanceOptionKinds.CleanupAfter1Minute,
+            "Settings.Performance.HiddenCleanup.1Minute"),
+        CreateCleanupDelayOption(
+            PerformanceOptionKinds.CleanupAfter5Minutes,
+            "Settings.Performance.HiddenCleanup.5Minutes"),
+        CreateCleanupDelayOption(
+            PerformanceOptionKinds.CleanupAfter10Minutes,
+            "Settings.Performance.HiddenCleanup.10Minutes"),
+        CreateCleanupDelayOption(
+            PerformanceOptionKinds.CleanupAfter15Minutes,
+            "Settings.Performance.HiddenCleanup.15Minutes")
+    ];
 
     public IReadOnlyList<SettingsOption> AvailablePerformanceCacheBudgetOptions =>
         WrapOptions(
@@ -251,8 +265,56 @@ public sealed partial class PerformanceSettingsViewModel : ObservableObject
             }
 
             _settings.SetHiddenCacheCleanupScope(normalized);
+            OnPropertyChanged(nameof(KeepWarmCacheWhenHidden));
             SyncPresentation();
         }
+    }
+
+    public bool KeepWarmCacheWhenHidden
+    {
+        get => string.Equals(
+            _selectedHiddenCacheCleanupScope,
+            PerformanceOptionKinds.HiddenCacheCleanupScopeWarm,
+            StringComparison.Ordinal);
+        set => SelectedHiddenCacheCleanupScope = value
+            ? PerformanceOptionKinds.HiddenCacheCleanupScopeWarm
+            : PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable;
+    }
+
+    public bool AllowTextMarquee
+    {
+        get => _enableTextMarqueeAnimations;
+        set => SetDecorativeAnimationOption(
+            PerformanceOptionKinds.DecorativeAnimationTextMarquee,
+            ref _enableTextMarqueeAnimations,
+            value);
+    }
+
+    public bool AllowVinylRotation
+    {
+        get => _enableVinylRotationAnimations;
+        set => SetDecorativeAnimationOption(
+            PerformanceOptionKinds.DecorativeAnimationVinylRotation,
+            ref _enableVinylRotationAnimations,
+            value);
+    }
+
+    public bool AllowGlanceRotation
+    {
+        get => _enableGlanceImageAutoRotation;
+        set => SetDecorativeAnimationOption(
+            PerformanceOptionKinds.DecorativeAnimationGlanceRotation,
+            ref _enableGlanceImageAutoRotation,
+            value);
+    }
+
+    public bool AllowCompactAmbient
+    {
+        get => _enableCompactAmbientAnimations;
+        set => SetDecorativeAnimationOption(
+            PerformanceOptionKinds.DecorativeAnimationCompactAmbient,
+            ref _enableCompactAmbientAnimations,
+            value);
     }
 
     // The three working-set trim switches. The idle and immediate-hidden
@@ -262,11 +324,52 @@ public sealed partial class PerformanceSettingsViewModel : ObservableObject
     [ObservableProperty]
     public partial bool IdleWorkingSetTrimEnabled { get; set; }
 
+    /// <summary>
+    /// The idle-trim combo: <see cref="PerformanceOptionKinds.CleanupOff"/>
+    /// while the trim switch is off, otherwise the stored quiet time.
+    /// </summary>
+    public int SelectedIdleWorkingSetTrimDelaySeconds
+    {
+        get => IdleWorkingSetTrimEnabled
+            ? _idleWorkingSetTrimDelaySeconds
+            : PerformanceOptionKinds.CleanupOff;
+        set
+        {
+            if (value == SelectedIdleWorkingSetTrimDelaySeconds)
+            {
+                return;
+            }
+
+            bool enabled = value != PerformanceOptionKinds.CleanupOff;
+            if (enabled)
+            {
+                _idleWorkingSetTrimDelaySeconds = value;
+                if (!_isSyncingPresentation)
+                {
+                    _settings.SetIdleWorkingSetTrimDelaySeconds(value);
+                }
+            }
+
+            // Persists through OnIdleWorkingSetTrimEnabledChanged.
+            IdleWorkingSetTrimEnabled = enabled;
+            OnPropertyChanged();
+        }
+    }
+
     [ObservableProperty]
     public partial bool ImmediateHiddenWorkingSetTrimEnabled { get; set; }
 
     [ObservableProperty]
     public partial bool QuiescenceWorkingSetTrimEnabled { get; set; }
+
+    [ObservableProperty]
+    public partial bool KeepCapsuleContentWarm { get; set; }
+
+    // Mirrors the capsule editor's IsCapsuleActive gate (pushed by the settings
+    // shell): the capsule keep-warm row only shows while some widget actually
+    // collapses into a capsule.
+    [ObservableProperty]
+    public partial bool IsCapsuleModeActive { get; set; }
 
     public IReadOnlyList<string> AvailableContinuousDecorativeAnimationOptions =>
         PerformanceOptionKinds.SupportedDecorativeAnimationOptions;
@@ -379,10 +482,12 @@ public sealed partial class PerformanceSettingsViewModel : ObservableObject
             _enableGlanceImageAutoRotation = presentation.AllowGlanceImageAutoRotation;
             _enableCompactAmbientAnimations = presentation.AllowCompactAmbientAnimations;
             IdleWorkingSetTrimEnabled = presentation.IdleWorkingSetTrimEnabled;
+            _idleWorkingSetTrimDelaySeconds = presentation.IdleWorkingSetTrimDelaySeconds;
             ImmediateHiddenWorkingSetTrimEnabled =
                 presentation.ImmediateHiddenWorkingSetTrimEnabled;
             QuiescenceWorkingSetTrimEnabled =
                 presentation.QuiescenceWorkingSetTrimEnabled;
+            KeepCapsuleContentWarm = presentation.KeepCapsuleContentWarm;
         }
         finally
         {
@@ -395,10 +500,17 @@ public sealed partial class PerformanceSettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(SelectedVisibleIdleCacheCleanupDelaySeconds));
         OnPropertyChanged(nameof(SelectedPerformanceCacheBudget));
         OnPropertyChanged(nameof(SelectedHiddenCacheCleanupScope));
+        OnPropertyChanged(nameof(KeepWarmCacheWhenHidden));
+        OnPropertyChanged(nameof(AllowTextMarquee));
+        OnPropertyChanged(nameof(AllowVinylRotation));
+        OnPropertyChanged(nameof(AllowGlanceRotation));
+        OnPropertyChanged(nameof(AllowCompactAmbient));
         OnPropertyChanged(nameof(ContinuousDecorativeAnimationsSummaryText));
         OnPropertyChanged(nameof(IdleWorkingSetTrimEnabled));
+        OnPropertyChanged(nameof(SelectedIdleWorkingSetTrimDelaySeconds));
         OnPropertyChanged(nameof(ImmediateHiddenWorkingSetTrimEnabled));
         OnPropertyChanged(nameof(QuiescenceWorkingSetTrimEnabled));
+        OnPropertyChanged(nameof(KeepCapsuleContentWarm));
     }
 
     /// <summary>
@@ -408,16 +520,48 @@ public sealed partial class PerformanceSettingsViewModel : ObservableObject
     /// </summary>
     public void RefreshLocalization()
     {
-        OnPropertyChanged(nameof(AvailablePerformanceModeOptions));
-        OnPropertyChanged(nameof(AvailableHiddenCacheCleanupDelayOptions));
-        OnPropertyChanged(nameof(AvailableVisibleIdleCacheCleanupDelayOptions));
-        OnPropertyChanged(nameof(AvailablePerformanceCacheBudgetOptions));
-        OnPropertyChanged(nameof(AvailableHiddenCacheCleanupScopeOptions));
+        string prevMode = SelectedPerformanceMode;
+        int prevHiddenDelay = SelectedHiddenCacheCleanupDelaySeconds;
+        int prevVisibleDelay = SelectedVisibleIdleCacheCleanupDelaySeconds;
+        int prevIdleTrimDelay = SelectedIdleWorkingSetTrimDelaySeconds;
+        string prevBudget = SelectedPerformanceCacheBudget;
+        string prevScope = SelectedHiddenCacheCleanupScope;
+
+        _isSyncingPresentation = true;
+        try
+        {
+            OnPropertyChanged(nameof(AvailablePerformanceModeOptions));
+            OnPropertyChanged(nameof(AvailableHiddenCacheCleanupDelayOptions));
+            OnPropertyChanged(nameof(AvailableVisibleIdleCacheCleanupDelayOptions));
+            OnPropertyChanged(nameof(AvailableIdleWorkingSetTrimDelayOptions));
+            OnPropertyChanged(nameof(AvailablePerformanceCacheBudgetOptions));
+            OnPropertyChanged(nameof(AvailableHiddenCacheCleanupScopeOptions));
+
+            SelectedPerformanceMode = prevMode;
+            SelectedHiddenCacheCleanupDelaySeconds = prevHiddenDelay;
+            SelectedVisibleIdleCacheCleanupDelaySeconds = prevVisibleDelay;
+            SelectedIdleWorkingSetTrimDelaySeconds = prevIdleTrimDelay;
+            SelectedPerformanceCacheBudget = prevBudget;
+            SelectedHiddenCacheCleanupScope = prevScope;
+
+            OnPropertyChanged(nameof(SelectedPerformanceMode));
+            OnPropertyChanged(nameof(SelectedHiddenCacheCleanupDelaySeconds));
+            OnPropertyChanged(nameof(SelectedVisibleIdleCacheCleanupDelaySeconds));
+            OnPropertyChanged(nameof(SelectedIdleWorkingSetTrimDelaySeconds));
+            OnPropertyChanged(nameof(SelectedPerformanceCacheBudget));
+            OnPropertyChanged(nameof(SelectedHiddenCacheCleanupScope));
+        }
+        finally
+        {
+            _isSyncingPresentation = false;
+        }
+
         OnPropertyChanged(nameof(ContinuousDecorativeAnimationsSummaryText));
     }
 
     partial void OnIdleWorkingSetTrimEnabledChanged(bool value)
     {
+        OnPropertyChanged(nameof(SelectedIdleWorkingSetTrimDelaySeconds));
         if (_isSyncingPresentation)
         {
             return;
@@ -447,6 +591,34 @@ public sealed partial class PerformanceSettingsViewModel : ObservableObject
         }
 
         _settings.SetQuiescenceWorkingSetTrimEnabled(value);
+    }
+
+    partial void OnKeepCapsuleContentWarmChanged(bool value)
+    {
+        if (_isSyncingPresentation)
+        {
+            return;
+        }
+
+        _settings.SetKeepCapsuleContentWarm(value);
+        SyncPresentation();
+    }
+
+    private void SetDecorativeAnimationOption(string option, ref bool backingField, bool value)
+    {
+        if (backingField == value)
+        {
+            return;
+        }
+
+        backingField = value;
+        if (_isSyncingPresentation)
+        {
+            return;
+        }
+
+        _settings.SetDecorativeAnimationEnabled(option, value);
+        SyncPresentation();
     }
 
     private SettingsOption CreateCleanupDelayOption(int value, string key) =>

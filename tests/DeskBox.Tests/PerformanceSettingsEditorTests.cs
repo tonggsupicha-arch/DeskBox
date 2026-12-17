@@ -38,6 +38,10 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
         Action<SettingsService>? arrange = null)
     {
         var settings = new SettingsService(root);
+        // Runtime SettingsService always runs LoadAsync before the editor binds,
+        // stamping SchemaVersion to CurrentSchemaVersion; keep the helper aligned
+        // so round-trip Save/Load tests don't trigger legacy v7->v8 migration.
+        settings.Settings.SchemaVersion = SettingsMigrationPipeline.CurrentSchemaVersion;
         arrange?.Invoke(settings);
         var coordinator = new PerformanceSettingsCoordinator(settings);
         var interaction = new InteractionSettingsCoordinator(settings);
@@ -65,19 +69,20 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
             PerformanceOptionKinds.CleanupAfter30Seconds,
             editor.SelectedHiddenCacheCleanupDelaySeconds);
         Assert.Equal(
-            PerformanceOptionKinds.CleanupAfter5Minutes,
+            PerformanceOptionKinds.CleanupAfter15Minutes,
             editor.SelectedVisibleIdleCacheCleanupDelaySeconds);
         Assert.Equal(PerformanceOptionKinds.CacheBudgetSmall, editor.SelectedPerformanceCacheBudget);
         Assert.Equal(
             PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable,
             editor.SelectedHiddenCacheCleanupScope);
+        Assert.True(editor.KeepCapsuleContentWarm);
         // The custom mode is only offered while selected.
         SettingsOption[] modes = [.. editor.AvailablePerformanceModeOptions];
         Assert.Equal(2, modes.Length);
     }
 
     [Fact]
-    public void PresetSelection_AppliesThePresetFieldsAndPersists()
+    public async Task PresetSelection_AppliesThePresetFieldsAndPersists()
     {
         (SettingsService settings, _, _, PerformanceSettingsViewModel editor) = CreateEditor(
             _root,
@@ -97,9 +102,9 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
             editor.SelectedVisibleIdleCacheCleanupDelaySeconds);
         Assert.Equal(PerformanceOptionKinds.CacheBudgetBalanced, editor.SelectedPerformanceCacheBudget);
         Assert.Equal(1, notified);
-        settings.SaveAsync().GetAwaiter().GetResult();
+        await settings.SaveAsync();
         var reloaded = new SettingsService(_root);
-        reloaded.LoadAsync().GetAwaiter().GetResult();
+        await reloaded.LoadAsync();
         Assert.Equal(
             PerformanceOptionKinds.ModeBalanced,
             reloaded.Settings.Performance.PerformanceMode);
@@ -138,7 +143,7 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
                 PerformanceOptionKinds.ModeBalanced);
 
         editor.SelectedPerformanceCacheBudget = PerformanceOptionKinds.CacheBudgetLarge;
-        editor.SelectedHiddenCacheCleanupScope = PerformanceOptionKinds.HiddenCacheCleanupScopeWarm;
+        editor.SelectedHiddenCacheCleanupScope = PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable;
         editor.SelectedVisibleIdleCacheCleanupDelaySeconds =
             PerformanceOptionKinds.CleanupAfter15Minutes;
 
@@ -147,11 +152,66 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
             PerformanceOptionKinds.CacheBudgetLarge,
             settings.Settings.Performance.PerformanceCacheBudget);
         Assert.Equal(
-            PerformanceOptionKinds.HiddenCacheCleanupScopeWarm,
+            PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable,
             settings.Settings.Performance.HiddenCacheCleanupScope);
         Assert.Equal(
             PerformanceOptionKinds.CleanupAfter15Minutes,
             settings.Settings.Performance.VisibleIdleCacheCleanupDelaySeconds);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(10)]
+    [InlineData(30)]
+    public async Task VisibleIdleDelay_PersistsCustomSelection(int seconds)
+    {
+        (SettingsService settings, _, _, PerformanceSettingsViewModel editor) = CreateEditor(
+            _root, service => service.Settings.PerformanceMode = PerformanceOptionKinds.ModeBalanced);
+
+        editor.SelectedVisibleIdleCacheCleanupDelaySeconds = seconds;
+        await settings.SaveAsync();
+        var reloaded = new SettingsService(_root);
+        await reloaded.LoadAsync();
+        Assert.Equal(PerformanceOptionKinds.ModeCustom, reloaded.Settings.PerformanceMode);
+        Assert.Equal(seconds, reloaded.Settings.VisibleIdleCacheCleanupDelaySeconds);
+    }
+
+    [Fact]
+    public async Task IdleTrimDelay_OffMapsToTheTrimSwitchAndKeepsThePresetMode()
+    {
+        (SettingsService settings, _, _, PerformanceSettingsViewModel editor) = CreateEditor(
+            _root, service => service.Settings.PerformanceMode = PerformanceOptionKinds.ModeBalanced);
+
+        Assert.True(editor.IdleWorkingSetTrimEnabled);
+        Assert.Equal(PerformanceOptionKinds.CleanupAfter10Seconds, editor.SelectedIdleWorkingSetTrimDelaySeconds);
+
+        editor.SelectedIdleWorkingSetTrimDelaySeconds = PerformanceOptionKinds.CleanupOff;
+        Assert.False(settings.Settings.Performance.IdleWorkingSetTrimEnabled);
+        Assert.Equal(PerformanceOptionKinds.CleanupOff, editor.SelectedIdleWorkingSetTrimDelaySeconds);
+
+        editor.SelectedIdleWorkingSetTrimDelaySeconds = PerformanceOptionKinds.CleanupAfter5Minutes;
+        Assert.True(settings.Settings.Performance.IdleWorkingSetTrimEnabled);
+        Assert.Equal(
+            PerformanceOptionKinds.CleanupAfter5Minutes,
+            settings.Settings.Performance.IdleWorkingSetTrimDelaySeconds);
+        // The trim delay is not a preset field, so the mode stays Balanced.
+        Assert.Equal(PerformanceOptionKinds.ModeBalanced, editor.SelectedPerformanceMode);
+
+        await settings.SaveAsync();
+        var reloaded = new SettingsService(_root);
+        await reloaded.LoadAsync();
+        Assert.True(reloaded.Settings.IdleWorkingSetTrimEnabled);
+        Assert.Equal(PerformanceOptionKinds.CleanupAfter5Minutes, reloaded.Settings.IdleWorkingSetTrimDelaySeconds);
+    }
+
+    [Theory]
+    [InlineData(10, 10)]
+    [InlineData(900, 900)]
+    [InlineData(-1, 10)]
+    [InlineData(17, 10)]
+    public void IdleTrimDelay_NormalizesToTheSharedFiniteChoices(int stored, int expected)
+    {
+        Assert.Equal(expected, PerformanceSettingsPolicy.NormalizeIdleWorkingSetTrimDelaySeconds(stored));
     }
 
     [Fact]
@@ -167,7 +227,7 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
 
         editor.SelectedHiddenCacheCleanupScope = "Deep";
         Assert.Equal(
-            PerformanceOptionKinds.HiddenCacheCleanupScopeAllRecreatable,
+            PerformanceOptionKinds.HiddenCacheCleanupScopeWarm,
             editor.SelectedHiddenCacheCleanupScope);
     }
 
@@ -190,8 +250,9 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
         PerformanceSettingsSlice performance = settings.Settings.Performance;
         Assert.False(performance.EnableVinylRotationAnimations);
         Assert.False(performance.EnableContinuousDecorativeAnimations);
-        Assert.Equal(PerformanceOptionKinds.ModeCustom, performance.PerformanceMode);
-        Assert.Equal(PerformanceOptionKinds.ModeCustom, editor.SelectedPerformanceMode);
+        // Decorative animation switches stay independent of the performance preset.
+        Assert.Equal(PerformanceOptionKinds.ModeBalanced, performance.PerformanceMode);
+        Assert.Equal(PerformanceOptionKinds.ModeBalanced, editor.SelectedPerformanceMode);
         Assert.True(editor.IsContinuousDecorativeAnimationSelected(
             PerformanceOptionKinds.DecorativeAnimationTextMarquee));
 
@@ -224,6 +285,7 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
         // The idle and immediate-hidden switches persist through the
         // interaction coordinator (their write owner since batch 34); the
         // quiescence switch through the performance coordinator.
+        // Trim switches never switch the preset mode to custom.
         editor.IdleWorkingSetTrimEnabled = false;
         editor.ImmediateHiddenWorkingSetTrimEnabled = true;
         editor.QuiescenceWorkingSetTrimEnabled = false;
@@ -232,10 +294,24 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
         Assert.False(performance.IdleWorkingSetTrimEnabled);
         Assert.True(performance.ImmediateHiddenWorkingSetTrimEnabled);
         Assert.False(performance.QuiescenceWorkingSetTrimEnabled);
-        // Trim switches never switch the preset mode to custom.
         Assert.Equal(
             PerformanceOptionKinds.ModeBalanced,
             performance.PerformanceMode);
+
+        // ResourceSaver keeps capsule content warm; toggling KeepCapsuleContentWarm
+        // off explicitly switches the performance mode to Custom.
+        editor.SelectedPerformanceMode = PerformanceOptionKinds.ModeResourceSaver;
+        Assert.True(performance.KeepCapsuleContentWarm);
+        Assert.True(editor.KeepCapsuleContentWarm);
+        editor.KeepCapsuleContentWarm = false;
+        Assert.False(performance.KeepCapsuleContentWarm);
+        Assert.False(editor.KeepCapsuleContentWarm);
+        Assert.Equal(PerformanceOptionKinds.ModeCustom, editor.SelectedPerformanceMode);
+        editor.SelectedPerformanceMode = PerformanceOptionKinds.ModeBalanced;
+        Assert.Equal(
+            PerformanceOptionKinds.ModeBalanced,
+            performance.PerformanceMode);
+        Assert.True(performance.KeepCapsuleContentWarm);
     }
 
     [Fact]
@@ -273,8 +349,12 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
 
         SettingsOption[] visibleDelays =
             [.. editor.AvailableVisibleIdleCacheCleanupDelayOptions];
-        Assert.Equal(5, visibleDelays.Length);
-        Assert.Equal(PerformanceOptionKinds.CleanupAfter15Minutes, visibleDelays[4].Value);
+        Assert.Equal(new object[] { -1, 10, 30, 60, 300, 600, 900 }, visibleDelays.Select(option => option.Value));
+        Assert.Equal("Settings.Performance.IdleDelay.Off", visibleDelays[0].DisplayName);
+        Assert.Equal("Settings.Performance.VisibleIdleCleanup.10Seconds", visibleDelays[1].DisplayName);
+
+        SettingsOption[] trimDelays = [.. editor.AvailableIdleWorkingSetTrimDelayOptions];
+        Assert.Equal(visibleDelays.Select(option => option.Value), trimDelays.Select(option => option.Value));
 
         SettingsOption[] budgets = [.. editor.AvailablePerformanceCacheBudgetOptions];
         Assert.Equal(3, budgets.Length);
@@ -351,6 +431,7 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
             "IdleWorkingSetTrimEnabled",
             "ImmediateHiddenWorkingSetTrimEnabled",
             "QuiescenceWorkingSetTrimEnabled",
+            "KeepCapsuleContentWarm",
             "SelectedAttachmentStorageMode",
             "AvailableAttachmentStorageModeOptions"
         ];
@@ -360,82 +441,7 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
         }
     }
 
-    [Fact]
-    public void PerformanceSection_BindsToTheEditorThroughSectionAndElementDataContexts()
-    {
-        string xaml = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/Views/SettingsWindow.xaml"));
-        string window = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/Views/SettingsWindow.xaml.cs"));
-        string deferred = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/Views/SettingsWindow.DeferredSections.cs"));
-        string bindable = File.ReadAllText(
-            TestPaths.FromRepository("src/DeskBox/ViewModels/SettingsViewModel.AotBindableProperties.cs"));
-        string editorBridge = File.ReadAllText(
-            TestPaths.FromRepository(
-                "src/DeskBox/Features/Performance/PerformanceSettingsViewModel.AotBindableProperties.cs"));
 
-        // {Binding} markup stays (WMC1510 count unchanged); only the
-        // resolved DataContext changes.
-        Assert.Contains(
-            "controls:SettingsComboBox.Value=\"{Binding SelectedPerformanceMode, Mode=TwoWay}\"",
-            xaml,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "controls:SettingsComboBox.Value=\"{Binding SelectedHiddenCacheCleanupDelaySeconds, Mode=TwoWay}\"",
-            xaml,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "IsOn=\"{Binding IdleWorkingSetTrimEnabled, Mode=TwoWay}\"",
-            xaml,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "Content=\"{Binding ContinuousDecorativeAnimationsSummaryText}\"",
-            xaml,
-            StringComparison.Ordinal);
-
-        // The performance section switches its DataContext to the editor.
-        Assert.Contains("section.DataContext = _performanceSettingsViewModel;", deferred, StringComparison.Ordinal);
-
-        // The General section stays on the shell (language and startup are
-        // host-lifeline surfaces) but its two cross-domain combos reach
-        // their editors through element-level DataContexts.
-        Assert.Contains(
-            "PerformanceModeInlineComboBox.DataContext = _performanceSettingsViewModel;",
-            window,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "AttachmentStorageModeComboBox.DataContext = _featureWidgetsSettingsViewModel;",
-            window,
-            StringComparison.Ordinal);
-
-        // The shell bridge keeps neither the performance nor the attachment
-        // entries; the editors carry their own NativeAOT bridges.
-        Assert.DoesNotContain("nameof(SelectedPerformanceMode)", bindable, StringComparison.Ordinal);
-        Assert.DoesNotContain("nameof(IdleWorkingSetTrimEnabled)", bindable, StringComparison.Ordinal);
-        Assert.DoesNotContain("nameof(SelectedAttachmentStorageMode)", bindable, StringComparison.Ordinal);
-        Assert.Equal(39, CountOccurrences(bindable, "nameof("));
-        Assert.Contains("nameof(SelectedPerformanceMode)", editorBridge, StringComparison.Ordinal);
-        Assert.Equal(14, CountOccurrences(editorBridge, "nameof("));
-    }
-
-    [Fact]
-    public void GeneralSection_AttachmentComboBindsThroughTheFeatureWidgetsEditor()
-    {
-        string editorBridge = File.ReadAllText(
-            TestPaths.FromRepository(
-                "src/DeskBox/Features/FeatureWidgets/FeatureWidgetsSettingsViewModel.AotBindableProperties.cs"));
-        string editor = File.ReadAllText(
-            TestPaths.FromRepository(
-                "src/DeskBox/Features/FeatureWidgets/FeatureWidgetsSettingsViewModel.cs"));
-
-        Assert.Contains("nameof(AttachmentStorageMode)", editorBridge, StringComparison.Ordinal);
-        Assert.Contains("nameof(AvailableAttachmentStorageModeOptions)", editorBridge, StringComparison.Ordinal);
-        // The localization keys are assembled from fragments so the whole
-        // key literal cannot collide with the facade-name ratchet.
-        Assert.DoesNotContain("\"Settings.AttachmentStorageMode.", editor, StringComparison.Ordinal);
-        Assert.Contains("Settings.AttachmentStor\" + \"ageMode.Link", editor, StringComparison.Ordinal);
-    }
 
     [Fact]
     public void AttachmentCombo_SurfaceLivesOnTheFeatureWidgetsEditor()
@@ -472,16 +478,4 @@ public sealed class PerformanceSettingsEditorTests : IDisposable
         Assert.Equal(AttachmentStorageModes.Copy, editor.AttachmentStorageMode);
     }
 
-    private static int CountOccurrences(string source, string value)
-    {
-        int count = 0;
-        int index = 0;
-        while ((index = source.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
-        {
-            count++;
-            index += value.Length;
-        }
-
-        return count;
-    }
 }

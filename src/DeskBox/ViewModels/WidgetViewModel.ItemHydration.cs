@@ -17,6 +17,11 @@ public partial class WidgetViewModel
         if (!string.IsNullOrWhiteSpace(Config.MappedFolderPath))
         {
             Config.MappedFolderPath = Path.GetFullPath(Config.MappedFolderPath);
+            if (DeskBox.Services.Storage.WidgetFolderIdentityService.RefreshPersistedIdentityIfPresent(Config))
+            {
+                _settingsService.SaveDebounced(notifySubscribers: false);
+            }
+
             return;
         }
 
@@ -28,9 +33,23 @@ public partial class WidgetViewModel
             SettingsService.NormalizeManagedStorageRootPath(_settingsService.Settings.DefaultManagedStorageRootPath),
             Config.ManagedFolderName);
         Directory.CreateDirectory(Config.MappedFolderPath);
+        _ = DeskBox.Services.Storage.WidgetFolderIdentityService.RefreshPersistedIdentityIfPresent(Config);
         Config.Items.Clear();
         ResetAddedAtTracking();
         _settingsService.SaveDebounced();
+    }
+
+    internal string EnsureManagedFolderForDrop()
+    {
+        EnsureFolderBackedConfig();
+        MappedFolderPath = Config.MappedFolderPath;
+        if (string.IsNullOrWhiteSpace(CurrentFolderPath))
+        {
+            _mappedFolderTraversalPath = ResolveMappedFolderTraversalPath();
+            SetCurrentFolderPath(_mappedFolderTraversalPath);
+        }
+
+        return CurrentFolderPath ?? Config.MappedFolderPath ?? string.Empty;
     }
 
     private string CreateAvailableManagedFolderName(string displayName, string widgetId)
@@ -161,14 +180,26 @@ public partial class WidgetViewModel
         }
 
         long afterEnumerateMs = loadStopwatch.ElapsedMilliseconds;
+        _activeAddedAtDirectories = folderPath.Equals(userDesktop, StringComparison.OrdinalIgnoreCase)
+            ? [NormalizeAddedAtDirectoryKey(userDesktop), NormalizeAddedAtDirectoryKey(publicDesktop)]
+            : [NormalizeAddedAtDirectoryKey(folderPath)];
         ApplyPersistedAddedTimes(items);
         cancellationToken.ThrowIfCancellationRequested();
         beforeItemsReplaced?.Invoke();
         long afterAddedMs = loadStopwatch.ElapsedMilliseconds;
-        SyncFolderItems(items);
-        long afterSyncMs = loadStopwatch.ElapsedMilliseconds;
-        SortItems();
-        long afterSortMs = loadStopwatch.ElapsedMilliseconds;
+        long afterSyncMs;
+        long afterSortMs;
+        using (DeferStackDisplayRebuild())
+        {
+            SyncFolderItems(items);
+            afterSyncMs = loadStopwatch.ElapsedMilliseconds;
+            SortItems();
+            afterSortMs = loadStopwatch.ElapsedMilliseconds;
+        }
+        if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
+        {
+            EnsureProjectionAndRenderWindowSynchronizedForHydration();
+        }
         if (clearIconCacheBeforeHydration)
         {
             ClearCurrentItemIconCache();
@@ -205,7 +236,7 @@ public partial class WidgetViewModel
             .Select(item => item.Path)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        if (Config.SortMode == WidgetSortMode.Manual)
+        if (EffectiveSortMode == WidgetSortMode.Manual)
         {
             List<string> liveOrderPaths = Items.Select(item => item.Path).ToList();
             List<WidgetItem> snapshotItems = refreshedItems
@@ -226,13 +257,24 @@ public partial class WidgetViewModel
             IReadOnlyList<WidgetItem> reconciled = WidgetManualOrderPolicy.Reconcile(
                 snapshotItems,
                 liveOrderPaths,
-                Config.Items,
+                GetPersistedManualOrderItemsForCurrentFolder(),
                 item => item.Path);
 
             ApplyReconciledManualOrder(reconciled);
             NormalizeSortOrder();
             PersistManualOrderSnapshotIfChanged();
             return;
+        }
+
+        IReadOnlyList<WidgetItem> orderedItems = refreshedItems;
+        if (Items.Count == 0 && refreshedItems.Count > 1)
+        {
+            // Pre-sorting the initial folder snapshot lets SyncFolderItems
+            // append in final order instead of inserting unsorted items and
+            // turning the trailing SortItems() into an O(N^2) Move storm.
+            var preSorted = refreshedItems.ToList();
+            preSorted.Sort(CompareItems);
+            orderedItems = preSorted;
         }
 
         for (int index = Items.Count - 1; index >= 0; index--)
@@ -243,9 +285,9 @@ public partial class WidgetViewModel
             }
         }
 
-        for (int targetIndex = 0; targetIndex < refreshedItems.Count; targetIndex++)
+        for (int targetIndex = 0; targetIndex < orderedItems.Count; targetIndex++)
         {
-            var refreshedItem = refreshedItems[targetIndex];
+            var refreshedItem = orderedItems[targetIndex];
             if (!existingByPath.TryGetValue(refreshedItem.Path, out var existingItem))
             {
                 Items.Insert(targetIndex, refreshedItem);
@@ -296,11 +338,89 @@ public partial class WidgetViewModel
         }
     }
 
+    internal int ComputeCurrentIconRequestSignature() =>
+        HashCode.Combine(
+            IconHelper.QuantizeShellIconRequestSize(_iconDecodePixelWidth),
+            _iconDecodePixelWidth,
+            _hideShortcutArrowOverlay,
+            _showImageFilesAsIcons);
+
+    internal int TryApplyWarmIconsSynchronously()
+    {
+        if (_isDisposed || _isIconHydrationDormant)
+        {
+            return 0;
+        }
+
+        if (_dispatcherQueue is not null && !_dispatcherQueue.HasThreadAccess)
+        {
+            return 0;
+        }
+
+        int signature = ComputeCurrentIconRequestSignature();
+        int applied = 0;
+        foreach (WidgetItem item in ResolveIconHydrationItems(HydrationUniverseItems))
+        {
+            if (string.IsNullOrWhiteSpace(item.Path))
+            {
+                continue;
+            }
+
+            if (item.Icon is not null &&
+                !item.IsProvisionalIcon &&
+                item.HydratedIconRequestSignature != 0 &&
+                item.HydratedIconRequestSignature != signature)
+            {
+                item.IsProvisionalIcon = true;
+                item.HydratedIconRequestSignature = 0;
+            }
+
+            if (item.Icon is not null)
+            {
+                continue;
+            }
+
+            if (_fileService.TryGetWarmIcon(
+                    item,
+                    _hideShortcutArrowOverlay,
+                    _showImageFilesAsIcons,
+                    _iconDecodePixelWidth,
+                    out var warmIcon,
+                    out bool isFinal,
+                    out bool isSharedTypeIcon) &&
+                warmIcon is not null)
+            {
+                item.Icon = warmIcon;
+                item.IsSharedTypeIcon = isSharedTypeIcon;
+                item.IsProvisionalIcon = !isFinal;
+                item.HydratedIconFileSize = item.FileSize;
+                item.HydratedIconStamp = item.LastModified;
+                item.HydratedIconRequestSignature = signature;
+
+                applied++;
+            }
+        }
+
+        return applied;
+    }
+
     private void StartItemHydration()
     {
-        if (_isDisposed)
+        if (_isDisposed || _dispatcherQueue is null)
         {
             return;
+        }
+
+        if (_dispatcherQueue.HasThreadAccess)
+        {
+            EnsureProjectionAndRenderWindowSynchronizedForHydration();
+            TryApplyWarmIconsSynchronously();
+        }
+
+        _pendingHealAfterActiveHydration = false;
+        if (!_isIconHydrationDormant)
+        {
+            _activeHydrationSkippedIconsWhileDormant = false;
         }
 
         int generation = Interlocked.Increment(ref _itemHydrationGeneration);
@@ -346,7 +466,9 @@ public partial class WidgetViewModel
                 _hideShortcutArrowOverlay,
                 _showImageFilesAsIcons,
                 resetTransientFailures: true);
-            item.Icon = null;
+            item.IsProvisionalIcon = item.Icon is not null;
+            item.HydratedIconRequestSignature = 0;
+            item.ResolvedIconPath = null;
             // Unstamped icons compare stale in the refresh merge, so a
             // redundant re-fetch after this extraction is the steady state.
             item.HydratedIconFileSize = -1;
@@ -407,12 +529,27 @@ public partial class WidgetViewModel
         }
         finally
         {
-            Interlocked.Decrement(ref _itemHydrationActiveCount);
+            int remainingActive = Interlocked.Decrement(ref _itemHydrationActiveCount);
             Interlocked.CompareExchange(
                 ref _itemHydrationCancellation,
                 null,
                 cancellation);
             cancellation.Dispose();
+            if (remainingActive == 0 &&
+                _pendingHealAfterActiveHydration &&
+                !_isDisposed &&
+                !_isIconHydrationDormant)
+            {
+                _pendingHealAfterActiveHydration = false;
+                if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
+                {
+                    HealReleasedItemIconsIfIdle();
+                }
+                else
+                {
+                    _dispatcherQueue.TryEnqueue(HealReleasedItemIconsIfIdle);
+                }
+            }
         }
     }
 
@@ -422,7 +559,9 @@ public partial class WidgetViewModel
         {
             if (!string.IsNullOrWhiteSpace(item.Path))
             {
-                item.Icon = null;
+                item.IsProvisionalIcon = item.Icon is not null;
+                item.HydratedIconRequestSignature = 0;
+                item.ResolvedIconPath = null;
                 _fileService.ClearIconCache(item.Path, _hideShortcutArrowOverlay, _showImageFilesAsIcons);
             }
         }
@@ -452,7 +591,55 @@ public partial class WidgetViewModel
         {
             if (item.Icon is not null && !displayed.Contains(item))
             {
+                if (item.IsSharedTypeIcon && !item.IsProvisionalIcon)
+                {
+                    continue;
+                }
+
                 item.Icon = null;
+                item.IsSharedTypeIcon = false;
+                item.IsProvisionalIcon = false;
+                item.HydratedIconRequestSignature = 0;
+                released++;
+            }
+        }
+
+        return released;
+    }
+
+    internal int ReleaseAllItemIcons(
+        bool resetRenderWindow = false,
+        bool preserveSharedTypeIcons = false)
+    {
+        if (_isDisposed)
+        {
+            return 0;
+        }
+
+        _isIconHydrationDormant = true;
+        Interlocked.Increment(ref _itemHydrationGeneration);
+        CancelItemHydration(
+            Interlocked.Exchange(ref _itemHydrationCancellation, null));
+        if (resetRenderWindow)
+        {
+            ResetRenderWindow();
+        }
+
+        int released = 0;
+        foreach (WidgetItem item in Items)
+        {
+            if (item.Icon is not null)
+            {
+                if (preserveSharedTypeIcons &&
+                    item.IsSharedTypeIcon &&
+                    !item.IsProvisionalIcon)
+                {
+                    continue;
+                }
+
+                item.Icon = null;
+                item.IsSharedTypeIcon = false;
+                item.IsProvisionalIcon = false;
                 released++;
             }
         }
@@ -498,18 +685,36 @@ public partial class WidgetViewModel
     /// </summary>
     internal void HealReleasedItemIconsIfIdle()
     {
-        if (_isDisposed || IsItemHydrationActive)
+        if (_isDisposed)
         {
             return;
         }
 
-        foreach (WidgetItem item in HydrationUniverseItems)
+        ResumeIconHydrationFromDormancy();
+        if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
         {
-            if (item.Icon is null)
+            EnsureProjectionAndRenderWindowSynchronizedForHydration();
+            TryApplyWarmIconsSynchronously();
+        }
+
+        if (IsItemHydrationActive && !_activeHydrationSkippedIconsWhileDormant)
+        {
+            _pendingHealAfterActiveHydration = true;
+            return;
+        }
+
+        foreach (WidgetItem item in ResolveIconHydrationItems(HydrationUniverseItems))
+        {
+            if (item.Icon is null || item.IsProvisionalIcon)
             {
                 StartItemHydration();
                 return;
             }
+        }
+
+        if (HasMissingDisplayedItemMetadata())
+        {
+            StartItemHydration();
         }
     }
 
@@ -525,14 +730,14 @@ public partial class WidgetViewModel
     {
         await HydrateIconsAsync(
             generation,
-            clearCacheBeforeLoad: false,
+            tryWarmIcons: true,
             cancellationToken: cancellationToken);
 
         for (int retry = 0; retry < IconHydrationRetryCount; retry++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (generation != Volatile.Read(ref _itemHydrationGeneration) ||
-                !Items.Any(item => item.Icon is null))
+                !HasMissingTargetIcons())
             {
                 return;
             }
@@ -543,21 +748,28 @@ public partial class WidgetViewModel
                 cancellationToken);
             await HydrateIconsAsync(
                 generation,
-                clearCacheBeforeLoad: true,
+                tryWarmIcons: false,
                 cancellationToken: cancellationToken);
         }
     }
 
     private async Task HydrateIconsAsync(
         int generation,
-        bool clearCacheBeforeLoad,
+        bool tryWarmIcons,
         CancellationToken cancellationToken)
     {
-        var items = HydrationUniverseItems
-            .Where(item => item.Icon is null)
-            .OrderByDescending(item => item.IsShortcut)
-            .ThenBy(item => item.SortOrder)
-            .ToList();
+        if (_isIconHydrationDormant)
+        {
+            _activeHydrationSkippedIconsWhileDormant = true;
+            return;
+        }
+
+        List<WidgetItem> items = await RunOnHydrationCollectionThreadAsync(() =>
+            ResolveIconHydrationItems(HydrationUniverseItems)
+                .Where(item => item.Icon is null || item.IsProvisionalIcon)
+                .OrderByDescending(item => item.IsShortcut)
+                .ThenBy(item => item.SortOrder)
+                .ToList());
 
         for (int start = 0; start < items.Count; start += IconHydrationBatchSize)
         {
@@ -567,38 +779,99 @@ public partial class WidgetViewModel
                 return;
             }
 
-            var batch = items
-                .Skip(start)
-                .Take(IconHydrationBatchSize)
-                .Where(item => Items.Contains(item) && !string.IsNullOrWhiteSpace(item.Path))
+            int batchStart = start;
+            WidgetItem[] activeItems = await RunOnHydrationCollectionThreadAsync(() =>
+            {
+                if (tryWarmIcons && batchStart > 0)
+                {
+                    TryApplyWarmIconsSynchronously();
+                }
+
+                return items
+                    .Skip(batchStart)
+                    .Take(IconHydrationBatchSize)
+                    .Where(item =>
+                        Items.Contains(item) &&
+                        !string.IsNullOrWhiteSpace(item.Path) &&
+                        (item.Icon is null || item.IsProvisionalIcon))
+                    .ToArray();
+            });
+            var batch = activeItems
                 .Select(item => HydrateIconAsync(
                     item,
                     generation,
-                    clearCacheBeforeLoad,
                     cancellationToken))
                 .ToArray();
-            var results = await Task.WhenAll(batch);
-            await WaitForCompactTransitionHydrationPauseAsync(generation, cancellationToken);
-
-            foreach (var (item, icon) in results)
+            if (batch.Length > 0)
             {
-                if (item is null)
+                var hydratedResults = await Task.WhenAll(batch);
+                await WaitForCompactTransitionHydrationPauseAsync(generation, cancellationToken);
+                if (generation == Volatile.Read(ref _itemHydrationGeneration))
+                {
+                    ApplyHydratedIconBatch(hydratedResults, generation);
+                }
+
+                await Task.Yield();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+    }
+
+    private Task<T> RunOnHydrationCollectionThreadAsync<T>(Func<T> selector)
+    {
+        if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
+        {
+            return Task.FromResult(selector());
+        }
+
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_dispatcherQueue.TryEnqueue(() =>
+            {
+                try
+                {
+                    tcs.TrySetResult(selector());
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            }))
+        {
+            tcs.TrySetCanceled();
+        }
+
+        return tcs.Task;
+    }
+
+    private void ApplyHydratedIconBatch(
+        IReadOnlyList<(WidgetItem? Item, string ExpectedPath, IconHelper.ResolvedWidgetIconResult Result)> batchResults,
+        int generation)
+    {
+        void ApplyAll()
+        {
+            for (int i = 0; i < batchResults.Count; i++)
+            {
+                var (resolvedItem, expectedPath, result) = batchResults[i];
+                if (resolvedItem is null)
                 {
                     continue;
                 }
 
-                if (generation != Volatile.Read(ref _itemHydrationGeneration) ||
-                    !Items.Contains(item))
-                {
-                    return;
-                }
-
-                SetItemIcon(item, icon, item.Path, generation);
+                SetItemIconOnCurrentThread(
+                    resolvedItem,
+                    result,
+                    expectedPath,
+                    generation);
             }
-
-            await Task.Yield();
-            cancellationToken.ThrowIfCancellationRequested();
         }
+
+        if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
+        {
+            ApplyAll();
+            return;
+        }
+
+        _dispatcherQueue.TryEnqueue(ApplyAll);
     }
 
     /// <summary>
@@ -635,36 +908,28 @@ public partial class WidgetViewModel
         Interlocked.Decrement(ref _compactTransitionHydrationPauseCount);
     }
 
-    private async Task<(WidgetItem? Item, Microsoft.UI.Xaml.Media.Imaging.BitmapImage? Icon)> HydrateIconAsync(
+    private async Task<(WidgetItem? Item, string ExpectedPath, IconHelper.ResolvedWidgetIconResult Result)> HydrateIconAsync(
         WidgetItem item,
         int generation,
-        bool clearCacheBeforeLoad,
         CancellationToken cancellationToken)
     {
         string path = item.Path;
         if (string.IsNullOrWhiteSpace(path))
         {
-            return (null, null);
+            return (null, path, default);
         }
 
         try
         {
-            if (clearCacheBeforeLoad)
-            {
-                await _fileService.ClearIconCacheAsync(
-                    path,
-                    _hideShortcutArrowOverlay,
-                    _showImageFilesAsIcons,
-                    resetTransientFailures: false);
-            }
-
-            var icon = await _fileService.GetIconAsync(
+            // Retryable images are not cached as final. A retry must retain the
+            // proxy cooldown and confirmed no-thumbnail evidence for this file.
+            IconHelper.ResolvedWidgetIconResult resolved = await _fileService.GetIconDetailedAsync(
                     path,
                     _hideShortcutArrowOverlay,
                     _showImageFilesAsIcons,
                     _iconDecodePixelWidth)
                 .WaitAsync(cancellationToken);
-            return (item, icon);
+            return (item, path, resolved);
         }
         catch (OperationCanceledException) when (
             cancellationToken.IsCancellationRequested)
@@ -674,7 +939,7 @@ public partial class WidgetViewModel
         catch (Exception ex)
         {
             App.Log($"[IconHydration] Failed to load icon for '{path}' in widget '{Name}' ({Config.Id}): {ex.Message}");
-            return (item, null);
+            return (item, path, new(null, false, path, IconHelper.IconLoadStatus.RetryLater));
         }
     }
 
@@ -682,7 +947,7 @@ public partial class WidgetViewModel
         int generation,
         CancellationToken cancellationToken)
     {
-        var folders = HydrationUniverseItems
+        var folders = ResolveFolderCountHydrationItems(HydrationUniverseItems)
             .Where(item => item.IsFolder && !item.IsFolderItemCountLoaded)
             .ToList();
         int processed = 0;
@@ -742,7 +1007,7 @@ public partial class WidgetViewModel
         // Loaded flags keep this proportional: without them every
         // generation re-read the shell link of every shortcut in the
         // universe — the stack-projection scroll amplifier.
-        var shortcuts = HydrationUniverseItems
+        var shortcuts = ResolveShortcutHydrationItems(HydrationUniverseItems)
             .Where(item => item.IsShortcut && !item.IsShortcutTargetLoaded)
             .OrderBy(item => item.SortOrder)
             .ToList();
@@ -770,14 +1035,7 @@ public partial class WidgetViewModel
                 .ToArray();
             var results = await Task.WhenAll(batch);
 
-            foreach (var result in results)
-            {
-                SetShortcutTarget(
-                    result.Item,
-                    result.TargetPath,
-                    result.ExpectedPath,
-                    generation);
-            }
+            SetShortcutTarget(results, generation);
 
             await Task.Yield();
             cancellationToken.ThrowIfCancellationRequested();
@@ -788,7 +1046,7 @@ public partial class WidgetViewModel
         int generation,
         CancellationToken cancellationToken)
     {
-        var items = HydrationUniverseItems
+        var items = ResolveShellKindHydrationItems(HydrationUniverseItems)
             .Where(item => !item.IsShellKindLoaded)
             .OrderBy(item => item.SortOrder)
             .ToList();
@@ -816,55 +1074,41 @@ public partial class WidgetViewModel
                 .ToArray();
             var results = await Task.WhenAll(batch);
 
-            foreach (var result in results)
-            {
-                SetShellKind(
-                    result.Item,
-                    result.Kind,
-                    result.ExpectedPath,
-                    generation);
-            }
+            ApplyShellKindsBatch(results, generation);
 
             await Task.Yield();
             cancellationToken.ThrowIfCancellationRequested();
         }
     }
 
-    private void SetItemIcon(
+    private void SetItemIconOnCurrentThread(
         WidgetItem item,
-        Microsoft.UI.Xaml.Media.Imaging.BitmapImage? icon,
+        IconHelper.ResolvedWidgetIconResult result,
         string expectedPath,
         int generation)
     {
-        void Apply()
+        if (!CanApplyHydrationResult(item, expectedPath, generation)) return;
+        if (!string.IsNullOrWhiteSpace(result.ResolvedPath)) item.ResolvedIconPath = result.ResolvedPath;
+        if (result.Icon is null || (result.Retryable && item.Icon is not null && !item.IsSharedTypeIcon))
         {
-            if (CanApplyHydrationResult(item, expectedPath, generation))
-            {
-                item.Icon = icon;
-                if (icon is not null)
-                {
-                    // Freshness ledger: the snapshot that requested this
-                    // extraction is still the item's current stats, so the
-                    // merge can later tell "unchanged since extraction"
-                    // from "changed out-of-band".
-                    item.HydratedIconFileSize = item.FileSize;
-                    item.HydratedIconStamp = item.LastModified;
-                }
-            }
-        }
-
-        if (_dispatcherQueue.HasThreadAccess)
-        {
-            Apply();
+            item.IsProvisionalIcon = item.Icon is not null;
             return;
         }
 
-        _dispatcherQueue.TryEnqueue(Apply);
+        item.Icon = result.Icon;
+        item.IsSharedTypeIcon = result.IsSharedTypeIcon;
+        item.IsProvisionalIcon = result.Retryable;
+        if (!result.Retryable)
+        {
+            item.HydratedIconFileSize = item.FileSize;
+            item.HydratedIconStamp = item.LastModified;
+            item.HydratedIconRequestSignature = ComputeCurrentIconRequestSignature();
+        }
     }
 
     private void SetFolderItemCount(WidgetItem item, int count, string expectedPath, int generation)
     {
-        if (_dispatcherQueue.HasThreadAccess)
+        if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
         {
             if (CanApplyHydrationResult(item, expectedPath, generation))
             {
@@ -886,15 +1130,23 @@ public partial class WidgetViewModel
     }
 
     private void SetShortcutTarget(
-        WidgetItem item,
-        string targetPath,
-        string expectedPath,
+        (WidgetItem Item, string ExpectedPath, string TargetPath)[] results,
         int generation)
     {
+        if (results.Length == 0)
+        {
+            return;
+        }
+
         void Apply()
         {
-            if (CanApplyHydrationResult(item, expectedPath, generation))
+            foreach (var (item, expectedPath, targetPath) in results)
             {
+                if (!CanApplyHydrationResult(item, expectedPath, generation))
+                {
+                    continue;
+                }
+
                 item.TargetPath = targetPath;
                 if (!string.IsNullOrEmpty(targetPath))
                 {
@@ -912,10 +1164,15 @@ public partial class WidgetViewModel
                 // stored-metadata read is cache-hot at this point, so only
                 // PIDL-only links pay the vtable pass, once per item.
                 NamespaceShortcutHelper.ResolveKind(item);
+                if (item.NamespaceShortcutKind == NamespaceShortcutKind.RecycleBin)
+                {
+                    RecycleBinEmptyStateCache.Shared.EnsureWarm(
+                        _dispatcherQueue ?? Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread());
+                }
             }
         }
 
-        if (_dispatcherQueue.HasThreadAccess)
+        if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
         {
             Apply();
         }
@@ -947,7 +1204,7 @@ public partial class WidgetViewModel
             item.IsFolderItemCountLoaded = false;
         }
 
-        if (_dispatcherQueue.HasThreadAccess)
+        if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
         {
             Apply();
         }
@@ -957,25 +1214,41 @@ public partial class WidgetViewModel
         }
     }
 
-    private void SetShellKind(WidgetItem item, string kind, string expectedPath, int generation)
+    private void ApplyShellKindsBatch(
+        (WidgetItem Item, string ExpectedPath, string Kind)[] results,
+        int generation)
     {
+        if (results.Length == 0)
+        {
+            return;
+        }
+
         void Apply()
         {
-            if (!CanApplyHydrationResult(item, expectedPath, generation))
+            bool anyCategoryMayChange = false;
+            foreach (var (item, expectedPath, kind) in results)
             {
-                return;
+                if (!CanApplyHydrationResult(item, expectedPath, generation))
+                {
+                    continue;
+                }
+
+                bool categoryMayChange = !string.Equals(
+                    item.ShellKind,
+                    kind,
+                    StringComparison.OrdinalIgnoreCase);
+                item.ShellKind = kind;
+                item.IsShellKindLoaded = true;
+                anyCategoryMayChange |= categoryMayChange;
             }
 
-            bool categoryMayChange = !string.Equals(item.ShellKind, kind, StringComparison.OrdinalIgnoreCase);
-            item.ShellKind = kind;
-            item.IsShellKindLoaded = true;
-            if (categoryMayChange && FileStackGroupBy == SettingsService.FileStackGroupByKind)
+            if (anyCategoryMayChange && FileStackGroupBy == SettingsService.FileStackGroupByKind)
             {
                 QueueStackDisplayRebuild();
             }
         }
 
-        if (_dispatcherQueue.HasThreadAccess)
+        if (_dispatcherQueue is null || _dispatcherQueue.HasThreadAccess)
         {
             Apply();
         }
@@ -992,27 +1265,23 @@ public partial class WidgetViewModel
                string.Equals(item.Path, expectedPath, StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task RefreshShortcutIconsAsync()
+    private void RefreshShortcutIcons()
     {
-        int shortcutCount = Items.Count(item => item.IsShortcut);
-        using var perfScope = PerformanceLogger.Measure(
-            "WidgetViewModel.RefreshShortcutIcons",
-            $"id={Config.Id} count={shortcutCount}");
-
         foreach (var item in Items.Where(item => item.IsShortcut))
         {
-            var refreshedIcon = await _fileService.GetIconAsync(
-                item.Path,
-                _hideShortcutArrowOverlay,
-                _showImageFilesAsIcons,
-                _iconDecodePixelWidth);
-            item.Icon = refreshedIcon;
-            if (refreshedIcon is not null)
-            {
-                item.HydratedIconFileSize = item.FileSize;
-                item.HydratedIconStamp = item.LastModified;
-            }
+            item.IsProvisionalIcon = item.Icon is not null;
+            item.HydratedIconRequestSignature = 0;
         }
+        if (!_isIconHydrationDormant) StartItemHydration();
+    }
+
+    private void OnIconProxyRecovered()
+    {
+        _dispatcherQueue?.TryEnqueue(() =>
+        {
+            if (!_isDisposed && !_isIconHydrationDormant && HasMissingTargetIcons())
+                HealReleasedItemIconsIfIdle();
+        });
     }
 
     private void RefreshItemDisplayNames()

@@ -22,11 +22,15 @@ public enum FolderMappingConflictResult
 
     /// <summary>Reopen the folder picker.</summary>
     Repick,
+
+    /// <summary>Adopt an unclaimed direct subfolder of the managed storage root as a storage widget.</summary>
+    RestoreManagedWidget,
 }
 
 internal readonly record struct FolderMappingConflictButtonPlan(
     bool ShowOpenWidget,
-    bool ShowChangeStorage);
+    bool ShowChangeStorage,
+    bool ShowRestoreManagedWidget = false);
 
 /// <summary>
 /// Explains a rejected folder mapping in place. The previous flow announced
@@ -45,10 +49,12 @@ internal sealed partial class FolderMappingConflictWindow : Window
 
     private readonly AppWindow _appWindow;
     private readonly IntPtr _hWnd;
+    private readonly WindowWheelAndFocusGuard? _wheelAndFocusGuard;
     private readonly TaskCompletionSource<FolderMappingConflictResult> _completion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private FolderMappingConflictResult _primaryResult;
     private FolderMappingConflictResult? _secondaryResult;
+    private FolderMappingConflictResult _selectedResult = FolderMappingConflictResult.None;
 
     /// <summary>
     /// Pure, testable button selection. The actions must fit the conflict:
@@ -59,20 +65,47 @@ internal sealed partial class FolderMappingConflictWindow : Window
     /// </summary>
     internal static FolderMappingConflictButtonPlan PlanButtons(
         FileWidgetPathConflictKind kind,
-        FileWidgetPathRelation relation) =>
+        FileWidgetPathRelation relation,
+        bool canRestoreManagedWidget = false) =>
         kind == FileWidgetPathConflictKind.ExistingWidget
             ? new FolderMappingConflictButtonPlan(ShowOpenWidget: true, ShowChangeStorage: false)
             : new FolderMappingConflictButtonPlan(
                 ShowOpenWidget: false,
-                ShowChangeStorage: relation is not FileWidgetPathRelation.CandidateInsideOther);
+                ShowChangeStorage: relation is not FileWidgetPathRelation.CandidateInsideOther,
+                ShowRestoreManagedWidget: relation == FileWidgetPathRelation.CandidateInsideOther && canRestoreManagedWidget);
 
     public FolderMappingConflictWindow(
         LocalizationService localizationService,
         string body,
-        FolderMappingConflictButtonPlan plan)
+        FolderMappingConflictButtonPlan plan,
+        ThemeService? themeService = null)
     {
         InitializeComponent();
+
+        _hWnd = WindowNative.GetWindowHandle(this);
+        _wheelAndFocusGuard = WindowWheelAndFocusGuard.Attach(this, _hWnd, () => Content as FrameworkElement);
+        if (themeService is not null)
+        {
+            themeService.TrackWindow(this);
+        }
+        else
+        {
+            bool isDark = Win32Helper.IsSystemDarkMode();
+            if (Content is FrameworkElement root)
+            {
+                root.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
+            }
+
+            Win32Helper.SetWindowTheme(_hWnd, isDark);
+        }
+
         WindowsCompatibilityService.ApplySafeBackdrop(this);
+        if (Content is FrameworkElement flowRoot)
+        {
+            flowRoot.FlowDirection = Models.CustomWidgetLocaleCatalog.IsRightToLeftCulture(localizationService.CurrentCultureName)
+                ? FlowDirection.RightToLeft
+                : FlowDirection.LeftToRight;
+        }
 
         string title = localizationService.T("Widget.MapFolder.ConflictDialogTitle");
         Title = title;
@@ -88,6 +121,13 @@ internal sealed partial class FolderMappingConflictWindow : Window
                 FolderMappingConflictResult.OpenWidget);
             SetSecondary(repickLabel, FolderMappingConflictResult.Repick);
         }
+        else if (plan.ShowRestoreManagedWidget)
+        {
+            SetPrimary(
+                localizationService.T("Settings.ManagedStorage.RestoreAction"),
+                FolderMappingConflictResult.RestoreManagedWidget);
+            SetSecondary(repickLabel, FolderMappingConflictResult.Repick);
+        }
         else if (plan.ShowChangeStorage)
         {
             SetPrimary(
@@ -100,9 +140,15 @@ internal sealed partial class FolderMappingConflictWindow : Window
             SetPrimary(repickLabel, FolderMappingConflictResult.Repick);
         }
 
-        Closed += (_, _) => _completion.TrySetResult(FolderMappingConflictResult.None);
+        // Complete after Closed so the window is already torn down before any
+        // continuation (such as Repick opening a new picker) runs.
+        Closed += (_, _) =>
+        {
+            _wheelAndFocusGuard?.Dispose();
+            SystemBackdrop = null;
+            _completion.TrySetResult(_selectedResult);
+        };
 
-        _hWnd = WindowNative.GetWindowHandle(this);
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hWnd);
         _appWindow = AppWindow.GetFromWindowId(windowId);
         AppBranding.ApplyWindowIcon(_appWindow);
@@ -144,7 +190,7 @@ internal sealed partial class FolderMappingConflictWindow : Window
 
     private void Complete(FolderMappingConflictResult result)
     {
-        _completion.TrySetResult(result);
+        _selectedResult = result;
         Close();
     }
 

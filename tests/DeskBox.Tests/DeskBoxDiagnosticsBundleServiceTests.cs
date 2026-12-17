@@ -78,6 +78,39 @@ public sealed class DeskBoxDiagnosticsBundleServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ExportAsync_IncludesSanitizedUpdaterLogWhenPresent()
+    {
+        Directory.CreateDirectory(_temporaryRoot);
+        string logPath = Path.Combine(_temporaryRoot, "DeskBox.log");
+        string updaterLogPath = Path.Combine(_temporaryRoot, "DeskBox.Updater.log");
+        string userName = Environment.UserName;
+        string privatePath = $@"C:\Users\{userName}\AppData\Local\DeskBox\updates\1.6.0\DeskBox_Setup_1.6.0_x64.exe";
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+        await File.WriteAllTextAsync(
+            updaterLogPath,
+            $"2026-11-24 10:00:00.000 +08:00 Starting installer: {privatePath}\n" +
+            "2026-11-24 10:00:01.000 +08:00 Installer exited with code 1 (elevationRequired=True, logWritten=False, validateAdminCodeSignatures=True).\n");
+        var service = new DeskBoxDiagnosticsBundleService();
+
+        string archivePath = await service.ExportAsync(
+            _temporaryRoot,
+            CreateSnapshot(),
+            logPath);
+
+        Assert.True(File.Exists(archivePath));
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        Assert.Contains(
+            archive.Entries,
+            entry => string.Equals(entry.FullName, "DeskBox.Updater-sanitized.log", StringComparison.Ordinal));
+
+        string updaterLog = await ReadEntryAsync(archive, "DeskBox.Updater-sanitized.log");
+        Assert.DoesNotContain(userName, updaterLog, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("DeskBox_Setup_1.6.0_x64.exe", updaterLog, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("<PATH>", updaterLog, StringComparison.Ordinal);
+        Assert.Contains("validateAdminCodeSignatures=True", updaterLog, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void SanitizeDiagnosticsValue_KeepsImageNameButRedactsDirectories()
     {
         string value = $@"C:\Users\{Environment.UserName}\AppData\Local\DeskBox\DeskBox.exe";
@@ -171,6 +204,355 @@ public sealed class DeskBoxDiagnosticsBundleServiceTests : IDisposable
 
         Assert.Contains("HRESULT=0x80004005", sanitized, StringComparison.Ordinal);
         Assert.Contains("execute=0x80004005.", sanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SanitizeLog_PreservesIntegerCountsWhileRedactingNumericSecrets()
+    {
+        string source =
+            "[DragProtocol] stage=PackagePrepared paths=1 pathCount=4 file=2 failedItems=0 " +
+            "token=123456 password=999999 pathSample='C:\\Users\\simon\\Desktop\\a.txt'";
+
+        string sanitized = DeskBoxDiagnosticsBundleService.SanitizeLog(source);
+
+        Assert.Contains("paths=1", sanitized, StringComparison.Ordinal);
+        Assert.Contains("pathCount=4", sanitized, StringComparison.Ordinal);
+        Assert.Contains("file=2", sanitized, StringComparison.Ordinal);
+        Assert.Contains("failedItems=0", sanitized, StringComparison.Ordinal);
+        Assert.Contains("token=<REDACTED>", sanitized, StringComparison.Ordinal);
+        Assert.Contains("password=<REDACTED>", sanitized, StringComparison.Ordinal);
+        Assert.Contains("pathSample=<REDACTED>", sanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SanitizeStudioArchiveJson_PreservesValidJsonAndJsRegexLiterals_WhileRedactingPathsAndSecrets()
+    {
+        const string rawJson = """
+            {
+              "schemaVersion": 1,
+              "entries": [
+                {
+                  "entryId": "1a764b590895",
+                  "createdAtUtc": "2026-11-23T03:00:00Z",
+                  "eventKind": "studio-commit",
+                  "userPrompt": "Read C:\\Users\\alice\\Desktop\\secret.txt and call https://api.example.com/v1?api_key=abc123",
+                  "summaryOrError": "Loaded /Users/alice/.config/token.json and \\\\corp-fs\\private\\plan.md",
+                  "diagnostics": [
+                    "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+                  ],
+                  "manifestJson": "{\n  \"id\": \"deskbox.todo-agenda\",\n  \"apiKey\": \"sk-1234567890abcdef123456\",\n  \"icon\": \"C:\\\\Users\\\\alice\\\\icon.png\",\n  \"when\": \"${$computed.hasParsedTokens == 'true'}\"\n}",
+                  "logicJs": "function parse(iso) {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(iso);\n  const tokenOffset = m ? m.index + 1 : 0;\n  const secret = \"my-super-secret-value\";\n  const localFile = \"D:\\\\private\\\\notes.txt\";\n  return String(iso).replace(/\\s+/g, ' ') + tokenOffset;\n}"
+                }
+              ]
+            }
+            """;
+
+        string sanitized = DeskBoxDiagnosticsBundleService.SanitizeStudioArchiveJson(rawJson);
+
+        using System.Text.Json.JsonDocument parsed = System.Text.Json.JsonDocument.Parse(sanitized);
+        System.Text.Json.JsonElement entry = parsed.RootElement.GetProperty("entries")[0];
+        string logicJs = entry.GetProperty("logicJs").GetString()!;
+        string manifestJson = entry.GetProperty("manifestJson").GetString()!;
+        string prompt = entry.GetProperty("userPrompt").GetString()!;
+        string summary = entry.GetProperty("summaryOrError").GetString()!;
+        string diag = entry.GetProperty("diagnostics")[0].GetString()!;
+
+        Assert.Contains(@"/^(\d{4})-(\d{2})-(\d{2})$/", logicJs, StringComparison.Ordinal);
+        Assert.Contains(@"/\s+/g", logicJs, StringComparison.Ordinal);
+        Assert.Contains("const tokenOffset = m ? m.index + 1 : 0;", logicJs, StringComparison.Ordinal);
+        Assert.Contains("secret = \"<REDACTED>\"", logicJs, StringComparison.Ordinal);
+        Assert.DoesNotContain("my-super-secret-value", logicJs, StringComparison.Ordinal);
+        Assert.DoesNotContain("D:\\private\\notes.txt", logicJs, StringComparison.Ordinal);
+
+        using System.Text.Json.JsonDocument parsedManifest = System.Text.Json.JsonDocument.Parse(manifestJson);
+        Assert.Equal("<REDACTED>", parsedManifest.RootElement.GetProperty("apiKey").GetString());
+        Assert.Equal("<PATH>", parsedManifest.RootElement.GetProperty("icon").GetString());
+        Assert.Equal("${$computed.hasParsedTokens == 'true'}", parsedManifest.RootElement.GetProperty("when").GetString());
+
+        Assert.Contains("<PATH>", prompt, StringComparison.Ordinal);
+        Assert.Contains("https://api.example.com/v1?<QUERY_REDACTED>", prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("abc123", prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("corp-fs", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("/Users/alice", summary, StringComparison.Ordinal);
+        Assert.Equal("<SECRET>", diag);
+    }
+
+    [Fact]
+    public void SanitizeStudioArchiveJson_FailsClosedToValidEmptyArchiveOnCorruptJson()
+    {
+        string sanitized = DeskBoxDiagnosticsBundleService.SanitizeStudioArchiveJson(
+            "{\"schemaVersion\":1,\"entries\":[{\"secret\":\"sk-1234567890abcdef123456\"");
+
+        using System.Text.Json.JsonDocument parsed = System.Text.Json.JsonDocument.Parse(sanitized);
+        Assert.Equal(0, parsed.RootElement.GetProperty("entries").GetArrayLength());
+        Assert.DoesNotContain("sk-1234567890abcdef123456", sanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExportAsync_RespectsIncludeStudioRecentContextFlag_AndUpdatesReadme()
+    {
+        Directory.CreateDirectory(_temporaryRoot);
+        string logPath = Path.Combine(_temporaryRoot, "DeskBox.log");
+        string studioCacheDir = Path.Combine(_temporaryRoot, "data", "cache");
+        Directory.CreateDirectory(studioCacheDir);
+        string studioArchivePath = Path.Combine(studioCacheDir, "studio-ai-recent.json");
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+        await File.WriteAllTextAsync(
+            studioArchivePath,
+            """{"schemaVersion":1,"entries":[{"entryId":"e1","userPrompt":"Build a clock"}]}""");
+
+        var service = new DeskBoxDiagnosticsBundleService();
+
+        string outWithDir = Path.Combine(_temporaryRoot, "out-with");
+        string outWithoutDir = Path.Combine(_temporaryRoot, "out-without");
+
+        string zipWith = await service.ExportAsync(outWithDir, CreateSnapshot(), logPath, includeStudioRecentContext: true);
+        using (ZipArchive archiveWith = ZipFile.OpenRead(zipWith))
+        {
+            Assert.Contains(archiveWith.Entries, e => e.FullName == "studio-ai-recent.json");
+            string readmeWith = await ReadEntryAsync(archiveWith, "README.txt");
+            Assert.Contains("studio-ai-recent.json", readmeWith, StringComparison.Ordinal);
+        }
+
+        string zipWithout = await service.ExportAsync(outWithoutDir, CreateSnapshot(), logPath, includeStudioRecentContext: false);
+        using (ZipArchive archiveWithout = ZipFile.OpenRead(zipWithout))
+        {
+            Assert.DoesNotContain(archiveWithout.Entries, e => e.FullName == "studio-ai-recent.json");
+            string readmeWithout = await ReadEntryAsync(archiveWithout, "README.txt");
+            Assert.Contains("excluded", readmeWithout, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task ExportAsync_IncludesUpToTwoMostRecentSanitizedInnoInstallerLogs()
+    {
+        Directory.CreateDirectory(_temporaryRoot);
+        string logPath = Path.Combine(_temporaryRoot, "DeskBox.log");
+        string updatesDir = Path.Combine(_temporaryRoot, "updates");
+        Directory.CreateDirectory(updatesDir);
+        string userName = Environment.UserName;
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+
+        string oldestLog = Path.Combine(updatesDir, "installer-1.6.0.log");
+        string prevLog = Path.Combine(updatesDir, "installer-1.6.1.log");
+        string latestLog = Path.Combine(updatesDir, "installer-1.6.3.log");
+
+        await File.WriteAllTextAsync(oldestLog, "Oldest installer log should be capped out.\n");
+        File.SetLastWriteTimeUtc(oldestLog, new DateTime(2026, 11, 1, 10, 0, 0, DateTimeKind.Utc));
+
+        await File.WriteAllTextAsync(
+            prevLog,
+            $"2026-11-28 12:00:00.000   Dest filename: C:\\Users\\{userName}\\AppData\\Local\\Programs\\DeskBox\\DeskBox.exe\n");
+        File.SetLastWriteTimeUtc(prevLog, new DateTime(2026, 11, 28, 12, 0, 0, DateTimeKind.Utc));
+
+        await File.WriteAllTextAsync(
+            latestLog,
+            $"2026-12-01 15:00:00.000   Setup command line: /SL5=\"$10000\" /DIR=\"C:\\Users\\{userName}\\DeskBox\" /LOG=\"C:\\Users\\{userName}\\AppData\\Local\\DeskBox\\updates\\installer-1.6.3.log\"\n" +
+            "2026-12-01 15:00:02.000   Installation process succeeded.\n");
+        File.SetLastWriteTimeUtc(latestLog, new DateTime(2026, 12, 1, 15, 0, 0, DateTimeKind.Utc));
+
+        var service = new DeskBoxDiagnosticsBundleService();
+        string archivePath = await service.ExportAsync(_temporaryRoot, CreateSnapshot(), logPath);
+
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        Assert.Contains(archive.Entries, e => e.FullName == "installer-latest-sanitized.log");
+        Assert.Contains(archive.Entries, e => e.FullName == "installer-previous-sanitized.log");
+        Assert.Equal(2, archive.Entries.Count(e => e.FullName.StartsWith("installer-", StringComparison.Ordinal)));
+
+        string latestSanitized = await ReadEntryAsync(archive, "installer-latest-sanitized.log");
+        Assert.Contains("Installation process succeeded.", latestSanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain(userName, latestSanitized, StringComparison.OrdinalIgnoreCase);
+
+        string prevSanitized = await ReadEntryAsync(archive, "installer-previous-sanitized.log");
+        Assert.DoesNotContain(userName, prevSanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Oldest installer log", prevSanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SanitizeLog_RedactsInnoSetupSpacedPathsAndPreservesProtocolDeepLinkOverShellQueueWakeup()
+    {
+        string innoSample =
+            "2026-12-01 15:00:00.000   Original Setup EXE: C:\\Users\\John Smith\\Downloads\\DeskBox_Setup_1.6.3_x64.exe\r\n" +
+            "2026-12-01 15:00:01.000   Creating directory: C:\\Users\\张三\\AppData\\Local\\Programs\\DeskBox\r\n" +
+            "2026-12-01 15:00:02.000   Dest filename: D:\\Private Projects\\Client Alpha\\DeskBox\\DeskBox.exe\r\n";
+
+        string sanitized = DeskBoxDiagnosticsBundleService.SanitizeLog(innoSample);
+        Assert.DoesNotContain("John Smith", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("张三", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("Client Alpha", sanitized, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Original Setup EXE: <PATH>", sanitized, StringComparison.Ordinal);
+        Assert.Contains("Dest filename: <PATH>", sanitized, StringComparison.Ordinal);
+
+        Assert.True(DeskBoxProtocolActivationService.TryParseProtocolUri(
+            "deskbox://shell-queue",
+            out DeskBoxProtocolIntent? shellQueueIntent,
+            out _));
+        Assert.NotNull(shellQueueIntent);
+        Assert.Equal(DeskBoxProtocolAction.BackgroundStartup, shellQueueIntent.Action);
+        Assert.False(StartupLaunchPolicy.IsStartupLaunch(["deskbox://shell-queue"]));
+        Assert.True(StartupLaunchPolicy.IsStartupLaunch(["deskbox://startup"]));
+    }
+
+    [Fact]
+    public async Task CodeIntegrityAndSmartAppControlDiagnostics_FormatStatesAndSerializeInBundle()
+    {
+        Assert.Equal("NotPresent", DeskBoxDiagnosticsBundleService.FormatSmartAppControlPolicyState(null));
+        Assert.Equal("Off", DeskBoxDiagnosticsBundleService.FormatSmartAppControlPolicyState(0));
+        Assert.Equal("Enforcement", DeskBoxDiagnosticsBundleService.FormatSmartAppControlPolicyState(1));
+        Assert.Equal("Evaluation", DeskBoxDiagnosticsBundleService.FormatSmartAppControlPolicyState(2));
+        Assert.Equal("Enforcement", DeskBoxDiagnosticsBundleService.FormatSmartAppControlPolicyState("1"));
+        Assert.Equal("Unknown(9)", DeskBoxDiagnosticsBundleService.FormatSmartAppControlPolicyState(9));
+
+        Directory.CreateDirectory(_temporaryRoot);
+        string unsignedDummy = Path.Combine(_temporaryRoot, "DummyUnsigned.exe");
+        await File.WriteAllBytesAsync(unsignedDummy, "MZ-unsigned"u8.ToArray());
+
+        DeskBoxCodeIntegrityDiagnostic unsignedDiag =
+            DeskBoxDiagnosticsBundleService.CaptureCodeIntegrityDiagnosticSafe(unsignedDummy);
+        Assert.Equal("Unsigned", unsignedDiag.ExecutableSignatureStatus);
+        Assert.False(unsignedDiag.IsTrustedOfficialRelease);
+
+        string uacReport = DeskBox.App.GetUacPolicyReport();
+        Assert.Contains("SmartAppControl=", uacReport, StringComparison.Ordinal);
+        Assert.Contains("ExecutableSignature=", uacReport, StringComparison.Ordinal);
+
+        string logPath = Path.Combine(_temporaryRoot, "DeskBox.log");
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+        var snapshotWithCodeIntegrity = CreateSnapshot() with
+        {
+            CodeIntegrity = new DeskBoxCodeIntegrityDiagnostic(
+                ExecutableSignatureStatus: "Valid",
+                IsTrustedOfficialRelease: true,
+                SignerCommonName: "Tianyu Zhu",
+                SmartAppControlState: "Enforcement")
+        };
+
+        var service = new DeskBoxDiagnosticsBundleService();
+        string archivePath = await service.ExportAsync(_temporaryRoot, snapshotWithCodeIntegrity, logPath);
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        string diagnosticsJson = await ReadEntryAsync(archive, "diagnostics.json");
+        Assert.Contains("\"codeIntegrity\":", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"executableSignatureStatus\": \"Valid\"", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"signerCommonName\": \"Tianyu Zhu\"", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"smartAppControlState\": \"Enforcement\"", diagnosticsJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task HotkeyDiagnostics_CarryUIAccessRelayFields()
+    {
+        Directory.CreateDirectory(_temporaryRoot);
+        string logPath = Path.Combine(_temporaryRoot, "DeskBox.log");
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+        var snapshot = CreateSnapshot() with
+        {
+            SchemaVersion = DeskBoxDiagnosticsBundleService.CurrentSchemaVersion,
+            Hotkeys = CreateSnapshot().Hotkeys with
+            {
+                UsesUIAccessRelay = true,
+                IsUIAccessActive = true,
+                LastRelayFailureReason = "helper-exit:11"
+            }
+        };
+
+        var service = new DeskBoxDiagnosticsBundleService();
+        string archivePath = await service.ExportAsync(_temporaryRoot, snapshot, logPath);
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        string diagnosticsJson = await ReadEntryAsync(archive, "diagnostics.json");
+        Assert.Contains("\"usesUIAccessRelay\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"isUIAccessActive\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"lastRelayFailureReason\": \"helper-exit:11\"", diagnosticsJson, StringComparison.Ordinal);
+
+        // Positional constructions written before the fields existed keep compiling and
+        // read as "no relay information".
+        var legacy = new DeskBoxHotkeyDiagnostic(false, false, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, false, false, false, 0, 0);
+        Assert.False(legacy.UsesUIAccessRelay);
+        Assert.False(legacy.IsUIAccessActive);
+        Assert.Null(legacy.LastRelayFailureReason);
+    }
+
+    [Fact]
+    public async Task WidgetHostDiagnostics_CarryNativeLayerFactsInSchema13()
+    {
+        Assert.Equal(15, DeskBoxDiagnosticsBundleService.CurrentSchemaVersion);
+
+        Directory.CreateDirectory(_temporaryRoot);
+        string logPath = Path.Combine(_temporaryRoot, "DeskBox.log");
+        await File.WriteAllTextAsync(logPath, "[Startup] ready=True\n");
+        DeskBoxWidgetManagerDiagnostic manager = DeskBoxWidgetManagerDiagnostic.Empty with
+        {
+            DesktopHostTopMost = true,
+            Hosts =
+            [
+                new DeskBoxWidgetHostDiagnostic(
+                    1,
+                    WidgetKind.Weather,
+                    "weather",
+                    true,
+                    true,
+                    false,
+                    true,
+                    false,
+                    null,
+                    new DeskBoxDiagnosticRect(1825, 38, 719, 65),
+                    new DeskBoxDiagnosticRect(1825, 38, 719, 65))
+                with
+                {
+                    NativeVisible = false,
+                    DesktopOwned = true,
+                    TopMost = true
+                }
+            ]
+        };
+        var snapshot = CreateSnapshot() with
+        {
+            SchemaVersion = DeskBoxDiagnosticsBundleService.CurrentSchemaVersion,
+            MusicPlayback = new MusicPlaybackDiagnostic(0, 0, 0, 0,
+                [new(DateTimeOffset.UnixEpoch, "full", 37, MusicPlaybackState.Playing, 0, 0, null, 9, 0, false)]),
+            Settings = CreateSnapshot().Settings with { VerboseLogEnabled = true },
+            WidgetManager = manager
+        };
+
+        var service = new DeskBoxDiagnosticsBundleService();
+        string archivePath = await service.ExportAsync(_temporaryRoot, snapshot, logPath);
+        using ZipArchive archive = ZipFile.OpenRead(archivePath);
+        string diagnosticsJson = await ReadEntryAsync(archive, "diagnostics.json");
+        Assert.Contains($"\"schemaVersion\": {DeskBoxDiagnosticsBundleService.CurrentSchemaVersion}", diagnosticsJson, StringComparison.Ordinal);
+        using var document = System.Text.Json.JsonDocument.Parse(diagnosticsJson);
+        var music = document.RootElement.GetProperty("musicPlayback");
+        Assert.Equal(0, music.GetProperty("openCaptureStreams").GetInt32());
+        Assert.Equal(0, music.GetProperty("captureWorkers").GetInt32());
+        Assert.Equal(0, music.GetProperty("spectrumSubscriptions").GetInt32());
+        Assert.Equal(0, music.GetProperty("spectrumFrameTimers").GetInt32());
+        var sample = Assert.Single(music.GetProperty("recentSamples").EnumerateArray());
+        Assert.Equal(9, sample.GetProperty("previousDisplaySeconds").GetDouble());
+        Assert.Equal(0, sample.GetProperty("displaySeconds").GetDouble());
+        Assert.False(sample.GetProperty("hasPlayableMedia").GetBoolean());
+        Assert.Contains("\"nativeVisible\": false", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"desktopOwned\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"topMost\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"desktopHostTopMost\": true", diagnosticsJson, StringComparison.Ordinal);
+        Assert.Contains("\"verboseLogEnabled\": true", diagnosticsJson, StringComparison.Ordinal);
+
+        // Positional constructions written before the fields existed keep
+        // compiling and read as "no native layer information".
+        var legacyHost = new DeskBoxWidgetHostDiagnostic(
+            2,
+            WidgetKind.Weather,
+            "weather",
+            false,
+            true,
+            false,
+            false,
+            false,
+            null,
+            new DeskBoxDiagnosticRect(0, 0, 1, 1),
+            new DeskBoxDiagnosticRect(0, 0, 1, 1));
+        Assert.True(legacyHost.NativeVisible);
+        Assert.False(legacyHost.DesktopOwned);
+        Assert.False(legacyHost.TopMost);
+        Assert.False(legacyHost.Cloaked);
+        Assert.False(DeskBoxWidgetManagerDiagnostic.Empty.DesktopHostTopMost);
+        Assert.False(CreateSnapshot().Settings.VerboseLogEnabled);
     }
 
     private static DeskBoxDiagnosticSnapshot CreateSnapshot()

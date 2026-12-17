@@ -41,6 +41,13 @@ public sealed class FileWidgetSettingsSlice
     /// </summary>
     public bool ShowFileItemPathTooltips { get; set; } = true;
 
+    /// <summary>
+    /// Whether file widgets temporarily show the vertical scrollbar on scroll
+    /// or pointer activity and auto-hide it when idle; when <c>false</c>, the
+    /// scrollbar stays hidden while wheel/touchpad/auto-scroll remain active.
+    /// </summary>
+    public bool ShowFileWidgetScrollBar { get; set; } = true;
+
     /// <summary>Whether file widgets automatically group related items into stacks.</summary>
     public bool FileStacksEnabled { get; set; } = true;
 
@@ -64,7 +71,7 @@ public sealed class FileWidgetSettingsSlice
     /// How clicking a stack reveals its members. Valid values are
     /// <c>"Inline"</c> and <c>"Popover"</c>.
     /// </summary>
-    public string FileStackOpenMode { get; set; } = "Inline";
+    public string FileStackOpenMode { get; set; } = "Popover";
 
     /// <summary>
     /// Grid shape of the stack popover: <c>"Adaptive"</c>, <c>"Grid3"</c>
@@ -87,18 +94,21 @@ public sealed class FileWidgetSettingsSlice
     public string FileStackUnmatchedBehavior { get; set; } = "KeepLoose";
 
     /// <summary>
-    /// How files should be handled when dropped into a managed storage widget.
-    /// Valid values: <c>"Move"</c>, <c>"Copy"</c>, <c>"FollowWindows"</c>.
+    /// Default transfer behavior when files are dropped into a managed file
+    /// widget or transferred between widgets. Valid values:
+    /// <c>"Move"</c>, <c>"Copy"</c>, <c>"FollowWindows"</c>.
     /// </summary>
     public string ManagedDropAction { get; set; } = "Move";
 
     /// <summary>
-    /// The preferred drop effect advertised to external targets when files are
-    /// dragged out of a file widget. Valid values: <c>"FollowWindows"</c>
-    /// (no preferred effect — the target applies its native default),
-    /// <c>"Move"</c>, <c>"Copy"</c>.
+    /// Default transfer behavior advertised when files are dragged out of a
+    /// file widget to Desktop, Explorer, or external apps. Defaults to
+    /// <c>"Move"</c> on fresh installs and stays synchronized with
+    /// <see cref="ManagedDropAction"/> until customized independently (via
+    /// Settings, the drag HUD, or a preserved v1.5.9 upgrade). Valid values:
+    /// <c>"Move"</c>, <c>"Copy"</c>, <c>"FollowWindows"</c>.
     /// </summary>
-    public string ManagedDragOutAction { get; set; } = "FollowWindows";
+    public string ManagedDragOutAction { get; set; } = "Move";
 
     /// <summary>
     /// Whether the in-drag modifier tip (Shift=move / Ctrl=copy) is surfaced
@@ -151,4 +161,18 @@ public sealed class FileWidgetSettingsSlice
     /// Whether .lnk shortcuts should keep their extension hidden even when file extensions are shown.
     /// </summary>
     public bool HideShortcutExtensionWhenShowingFileExtensions { get; set; } = true;
+
+    /// <summary>
+    /// Whether DeskBox mirrors external mapped-folder file widgets as <c>.lnk</c>
+    /// shortcuts inside the default managed storage root. Defaults to true for
+    /// backward compatibility; turning it off deletes DeskBox-created mapped
+    /// shortcuts so the storage folder stays strictly limited to real folders.
+    /// </summary>
+    public bool SyncMappedWidgetShortcuts { get; set; } = true;
+
+    /// <summary>
+    /// Custom root folder where Custom Widgets write relative-path user exports
+    /// (<c>file.writeText</c> etc.). Empty uses <c>%USERPROFILE%\Documents\DeskBox</c>.
+    /// </summary>
+    public string CustomWidgetExportRootPath { get; set; } = string.Empty;
 }

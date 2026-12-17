@@ -15,6 +15,7 @@ public sealed class LocalizationServiceLanguageTests
         yield return [SettingsService.LanguageBengali, "bn"];
         yield return [SettingsService.LanguageRussian, "ru"];
         yield return [SettingsService.LanguageKorean, "ko"];
+        yield return [SettingsService.LanguageTurkish, "tr"];
         yield return [SettingsService.LanguageThai, "th"];
     }
 
@@ -32,6 +33,7 @@ public sealed class LocalizationServiceLanguageTests
         yield return ["BnBd"];
         yield return ["RuRu"];
         yield return ["KoKr"];
+        yield return ["TrTr"];
         yield return ["ThTh"];
     }
 
@@ -48,6 +50,7 @@ public sealed class LocalizationServiceLanguageTests
         Assert.Contains(SettingsService.LanguageBengali, localization.AvailableLanguageSettings);
         Assert.Contains(SettingsService.LanguageRussian, localization.AvailableLanguageSettings);
         Assert.Contains(SettingsService.LanguageKorean, localization.AvailableLanguageSettings);
+        Assert.Contains(SettingsService.LanguageTurkish, localization.AvailableLanguageSettings);
         Assert.Contains(SettingsService.LanguageThai, localization.AvailableLanguageSettings);
     }
 
@@ -78,6 +81,7 @@ public sealed class LocalizationServiceLanguageTests
             SettingsService.LanguageBengali => "BnBd",
             SettingsService.LanguageRussian => "RuRu",
             SettingsService.LanguageKorean => "KoKr",
+            SettingsService.LanguageTurkish => "TrTr",
             SettingsService.LanguageThai => "ThTh",
             _ => throw new ArgumentOutOfRangeException(nameof(language))
         });
@@ -132,6 +136,38 @@ public sealed class LocalizationServiceLanguageTests
     public void TraditionalChineseCulture_IsRecognized(string cultureName, bool expected)
     {
         Assert.Equal(expected, LocalizationService.IsTraditionalChineseCulture(cultureName));
+    }
+
+    [Fact]
+    public void InstallLanguageResolver_PrefersPerUserKeyAndFallsBackToMachineDirectInstall()
+    {
+        var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"HKEY_LOCAL_MACHINE\Software\DeskBox\DirectInstall"] = SettingsService.LanguageEnglish
+        };
+
+        Assert.Equal(
+            SettingsService.LanguageEnglish,
+            LocalizationService.TryResolveSupportedInstallLanguage((key, _) =>
+                values.GetValueOrDefault(key)));
+
+        values[@"HKEY_CURRENT_USER\Software\DeskBox\DirectInstall"] = SettingsService.LanguageJapanese;
+        Assert.Equal(
+            SettingsService.LanguageJapanese,
+            LocalizationService.TryResolveSupportedInstallLanguage((key, _) =>
+                values.GetValueOrDefault(key)));
+
+        values[@"HKEY_CURRENT_USER\Software\DeskBox"] = SettingsService.LanguageKorean;
+        Assert.Equal(
+            SettingsService.LanguageKorean,
+            LocalizationService.TryResolveSupportedInstallLanguage((key, _) =>
+                values.GetValueOrDefault(key)));
+
+        values[@"HKEY_CURRENT_USER\Software\DeskBox"] = "unsupported-locale";
+        Assert.Equal(
+            SettingsService.LanguageJapanese,
+            LocalizationService.TryResolveSupportedInstallLanguage((key, _) =>
+                values.GetValueOrDefault(key)));
     }
 
     private static IReadOnlyDictionary<string, string> GetResourceTable(string propertyName)

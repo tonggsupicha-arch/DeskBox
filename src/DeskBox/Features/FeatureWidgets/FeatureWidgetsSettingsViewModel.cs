@@ -68,20 +68,20 @@ public sealed partial class FeatureWidgetsSettingsViewModel : ObservableObject
             // Build a real SettingsOption[] (not a collection expression): the
             // hidden read-only-array type cannot marshal across the WinRT ABI
             // in Native AOT builds and would leave the ItemsSource empty.
-            _cachedFolderOpenBehaviorNames ??=
-            [
+            _cachedFolderOpenBehaviorNames ??= new string[]
+            {
                 _localize("Settings.FileWidget.FolderOpenBehavior.Explorer"),
                 _localize("Settings.FileWidget.FolderOpenBehavior.Embedded")
-            ];
-            return
-            [
+            };
+            return new SettingsOption[]
+            {
                 new SettingsOption(
                     FileWidgetFolderOpenBehaviors.Explorer,
                     _cachedFolderOpenBehaviorNames[0]),
                 new SettingsOption(
                     FileWidgetFolderOpenBehaviors.Embedded,
                     _cachedFolderOpenBehaviorNames[1])
-            ];
+            };
         }
     }
 
@@ -175,10 +175,23 @@ public sealed partial class FeatureWidgetsSettingsViewModel : ObservableObject
     {
         _cachedFolderOpenBehaviorNames = null;
         _cachedAttachmentStorageModeNames = null;
-        OnPropertyChanged(nameof(AvailableFolderOpenBehaviorOptions));
-        OnPropertyChanged(nameof(AvailableFolderOpenBehaviorOptionItems));
-        OnPropertyChanged(nameof(FolderOpenBehavior));
-        OnPropertyChanged(nameof(AvailableAttachmentStorageModeOptions));
+        string prevFolder = FolderOpenBehavior;
+        string prevAttach = AttachmentStorageMode;
+        _isSyncingPresentation = true;
+        try
+        {
+            OnPropertyChanged(nameof(AvailableFolderOpenBehaviorOptions));
+            OnPropertyChanged(nameof(AvailableFolderOpenBehaviorOptionItems));
+            OnPropertyChanged(nameof(AvailableAttachmentStorageModeOptions));
+            FolderOpenBehavior = prevFolder;
+            AttachmentStorageMode = prevAttach;
+            OnPropertyChanged(nameof(FolderOpenBehavior));
+            OnPropertyChanged(nameof(AttachmentStorageMode));
+        }
+        finally
+        {
+            _isSyncingPresentation = false;
+        }
     }
 
     public void SetFeatureWidgetEnabled(WidgetKind kind, bool enabled) =>
@@ -210,9 +223,6 @@ public sealed partial class FeatureWidgetsSettingsViewModel : ObservableObject
 
     public bool SetWeatherSkin(string? skin) =>
         _settings.SetWeatherSkin(skin);
-
-    public bool SetWeatherIconStyle(string? style) =>
-        _settings.SetWeatherIconStyle(style);
 
     public bool SetWeatherDataSource(string? source) =>
         _settings.SetWeatherDataSource(source);

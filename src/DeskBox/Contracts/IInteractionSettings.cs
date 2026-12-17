@@ -14,6 +14,26 @@ public static class WidgetLayerModes
 }
 
 /// <summary>
+/// Canonical click-raise scope values for Dynamic widget layering: raising only
+/// the clicked widget (<see cref="Single"/>), raising visible widgets on the
+/// active display (<see cref="CurrentDisplay"/>), or raising visible widgets
+/// across all displays (<see cref="AllDisplays"/>).
+/// </summary>
+public static class DynamicClickRaiseScopes
+{
+    public const string Single = "Single";
+    public const string CurrentDisplay = "CurrentDisplay";
+    public const string AllDisplays = "AllDisplays";
+
+    /// <summary>
+    /// Legacy pre-schema-20 alias for cross-display group raise; migrated to
+    /// <see cref="CurrentDisplay"/> on upgrade and normalized to
+    /// <see cref="AllDisplays"/> when supplied programmatically.
+    /// </summary>
+    public const string Group = "Group";
+}
+
+/// <summary>
 /// Canonical file-open method combo values (the page-level projection of the
 /// persisted <c>DoubleClickToOpen</c> flag), owned here so the interaction
 /// editor can build its option list and map selections without referencing
@@ -46,10 +66,12 @@ public readonly record struct InteractionSettingsSnapshot(
     double WidgetSnapSpacing,
     bool KeepWidgetsVisibleOnShowDesktop,
     string WidgetLayerMode,
+    string DynamicClickRaiseScope,
     bool ShowHoverButtons,
     string WidgetHoverButtonActions,
     bool IdleWorkingSetTrimEnabled,
-    bool ImmediateHiddenWorkingSetTrimEnabled);
+    bool ImmediateHiddenWorkingSetTrimEnabled,
+    bool EnableShellContextMenu = true);
 
 /// <summary>
 /// Settings-page writes for the interaction section: autostart reflection,
@@ -77,11 +99,13 @@ public readonly record struct InteractionSettingsSnapshot(
 /// </summary>
 public sealed record InteractionPresentationSettings(
     string LayerMode,
+    string ClickRaiseScope,
     bool SnapEnabled,
     double SnapSpacing,
     bool DoubleClickToOpen,
     bool KeepWidgetsVisibleOnShowDesktop,
-    bool FileItemContextMenuEnabled);
+    bool FileItemContextMenuEnabled,
+    bool ShellContextMenuEnabled = true);
 
 /// <summary>
 /// Immutable presentation snapshot of the global-hotkey card, computed by
@@ -110,6 +134,7 @@ public interface IInteractionSettings
     void SetAutoCheckForUpdates(bool value);
     void SetShowReleaseNotesAfterUpdate(bool value);
     void SetAutoDownloadUpdates(bool value);
+    void SetAutoSwitchUpdateRoute(bool value);
     void SetShowUpdateToastNotification(bool value);
     void SetSilentStartup(bool value);
 
@@ -121,6 +146,7 @@ public interface IInteractionSettings
 
     void SetKeepWidgetsVisibleOnShowDesktop(bool value);
     void SetWidgetLayerMode(string? mode);
+    void SetDynamicClickRaiseScope(string? scope);
 
     void SetShowHoverButtons(bool value);
     // Stores only: the shell schedules the save through its appearance-save
@@ -130,4 +156,5 @@ public interface IInteractionSettings
 
     void SetIdleWorkingSetTrimEnabled(bool value);
     void SetImmediateHiddenWorkingSetTrimEnabled(bool value);
+    void SetEnableShellContextMenu(bool value);
 }

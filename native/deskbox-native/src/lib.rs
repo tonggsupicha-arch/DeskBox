@@ -7,6 +7,7 @@
 use std::mem::size_of;
 
 mod explorer_shell_launch;
+mod input_hook;
 mod music_volume;
 mod quick_access;
 mod recycle_bin;
@@ -14,6 +15,7 @@ mod shortcut;
 
 pub const DESKBOX_NATIVE_ABI_VERSION: u32 = 2;
 pub const DESKBOX_EXPLORER_SHELL_LAUNCH_STRUCT_VERSION_1: u32 = 1;
+pub const DESKBOX_INPUT_HOOK_STRUCT_VERSION_1: u32 = 1;
 pub const DESKBOX_MUSIC_VOLUME_STRUCT_VERSION_1: u32 = 1;
 pub const DESKBOX_QUICK_ACCESS_STRUCT_VERSION_1: u32 = 1;
 pub const DESKBOX_RECYCLE_BIN_STRUCT_VERSION_1: u32 = 1;
@@ -28,8 +30,9 @@ pub const DESKBOX_NATIVE_CAPABILITY_MUSIC_VOLUME_V1: u64 = 1 << 5;
 pub const DESKBOX_NATIVE_CAPABILITY_EXPLORER_SHELL_LAUNCH_V1: u64 = 1 << 6;
 pub const DESKBOX_NATIVE_CAPABILITY_QUICK_ACCESS_V1: u64 = 1 << 7;
 pub const DESKBOX_NATIVE_CAPABILITY_RECYCLE_BIN_V1: u64 = 1 << 8;
+pub const DESKBOX_NATIVE_CAPABILITY_INPUT_HOOK_V1: u64 = 1 << 9;
 
-/// Stage 4D-4B enables every prior operation plus the Quick Access boundary.
+/// Stage 5C enables every prior operation plus the native low-level input hook boundary.
 pub const DESKBOX_NATIVE_CAPABILITIES: u64 = DESKBOX_NATIVE_CAPABILITY_SHORTCUT_READ_STORED_RAW_V2
     | DESKBOX_NATIVE_CAPABILITY_SHORTCUT_READ_EFFECTIVE_DIAGNOSTIC_V2
     | DESKBOX_NATIVE_CAPABILITY_SHORTCUT_RESOLVE_NO_UI_V2
@@ -38,7 +41,8 @@ pub const DESKBOX_NATIVE_CAPABILITIES: u64 = DESKBOX_NATIVE_CAPABILITY_SHORTCUT_
     | DESKBOX_NATIVE_CAPABILITY_MUSIC_VOLUME_V1
     | DESKBOX_NATIVE_CAPABILITY_EXPLORER_SHELL_LAUNCH_V1
     | DESKBOX_NATIVE_CAPABILITY_QUICK_ACCESS_V1
-    | DESKBOX_NATIVE_CAPABILITY_RECYCLE_BIN_V1;
+    | DESKBOX_NATIVE_CAPABILITY_RECYCLE_BIN_V1
+    | DESKBOX_NATIVE_CAPABILITY_INPUT_HOOK_V1;
 
 pub const DESKBOX_NATIVE_STATUS_OK: u32 = 0;
 pub const DESKBOX_NATIVE_STATUS_INVALID_ARGUMENT: u32 = 1;
@@ -57,6 +61,16 @@ pub const DESKBOX_NATIVE_E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
 pub const DESKBOX_NATIVE_E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 pub const DESKBOX_NATIVE_HRESULT_INSUFFICIENT_BUFFER: i32 = 0x8007_007A_u32 as i32;
 pub const DESKBOX_NATIVE_HRESULT_NOT_ATTEMPTED: i32 = 0x8000_000A_u32 as i32;
+
+/// This DLL is loaded in-process; an unguarded panic would terminate the host
+/// DeskBox.exe. Degrade to INTERNAL_ERROR and leave the (possibly mid-write)
+/// result envelope untouched — the C# caller treats non-OK status as failure.
+fn ffi_status_guard(body: impl FnOnce() -> u32) -> u32 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(status) => status,
+        Err(_) => DESKBOX_NATIVE_STATUS_INTERNAL_ERROR,
+    }
+}
 
 pub const DESKBOX_SHORTCUT_READ_MODE_STORED_RAW: u32 = 1;
 pub const DESKBOX_SHORTCUT_READ_MODE_EFFECTIVE_DIAGNOSTIC: u32 = 2;
@@ -142,6 +156,11 @@ pub const DESKBOX_RECYCLE_BIN_PHASE_PROPERTY: u32 = 1 << 6;
 pub const DESKBOX_RECYCLE_BIN_PHASE_INVOKE: u32 = 1 << 7;
 pub const DESKBOX_RECYCLE_BIN_MAX_INPUT_CHARS: u32 = 32_767;
 
+pub const DESKBOX_INPUT_HOOK_OPERATION_START_MOUSE_LL: u32 = 1;
+pub const DESKBOX_INPUT_HOOK_OPERATION_STOP_MOUSE_LL: u32 = 2;
+pub const DESKBOX_INPUT_HOOK_OPERATION_QUERY_AND_DRAIN_MOUSE_LL: u32 = 3;
+pub const DESKBOX_INPUT_HOOK_MAX_SAMPLE_CAPACITY: u32 = 32;
+
 pub const DESKBOX_SHORTCUT_READ_REQUEST_V2_SIZE_64: u32 = 144;
 pub const DESKBOX_SHORTCUT_READ_RESULT_V2_SIZE_64: u32 = 136;
 pub const DESKBOX_SHORTCUT_RESOLVE_REQUEST_V2_SIZE_64: u32 = 192;
@@ -158,6 +177,9 @@ pub const DESKBOX_QUICK_ACCESS_REQUEST_V1_SIZE_64: u32 = 96;
 pub const DESKBOX_QUICK_ACCESS_RESULT_V1_SIZE_64: u32 = 112;
 pub const DESKBOX_RECYCLE_BIN_REQUEST_V1_SIZE_64: u32 = 80;
 pub const DESKBOX_RECYCLE_BIN_RESULT_V1_SIZE_64: u32 = 104;
+pub const DESKBOX_MOUSE_DOWN_SAMPLE_V1_SIZE_64: u32 = 16;
+pub const DESKBOX_INPUT_HOOK_REQUEST_V1_SIZE_64: u32 = 64;
+pub const DESKBOX_INPUT_HOOK_RESULT_V1_SIZE_64: u32 = 80;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -445,6 +467,47 @@ pub struct DeskBoxRecycleBinResultV1 {
     pub reserved: [u64; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeskBoxMouseDownSampleV1 {
+    pub pt_x: i32,
+    pub pt_y: i32,
+    pub event_time: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DeskBoxInputHookRequestV1 {
+    pub struct_size: u32,
+    pub struct_version: u32,
+    pub operation: u32,
+    pub flags: u32,
+    pub notify_event_handle: u64,
+    pub samples_buffer: *mut DeskBoxMouseDownSampleV1,
+    pub sample_capacity: u32,
+    pub reserved0: u32,
+    pub reserved: [u64; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DeskBoxInputHookResultV1 {
+    pub struct_size: u32,
+    pub struct_version: u32,
+    pub status: u32,
+    pub operation_hresult: i32,
+    pub win32_error: u32,
+    pub is_active: u32,
+    pub thread_id: u32,
+    pub drained_sample_count: u32,
+    pub last_callback_ticks: u64,
+    pub mouse_down_count: u64,
+    pub injected_count: u64,
+    pub dropped_count: u64,
+    pub reserved: [u64; 2],
+}
+
 const fn empty_result() -> DeskBoxShortcutReadResultV2 {
     DeskBoxShortcutReadResultV2 {
         struct_size: DESKBOX_SHORTCUT_READ_RESULT_V2_SIZE_64,
@@ -604,6 +667,24 @@ const fn empty_recycle_bin_result() -> DeskBoxRecycleBinResultV1 {
         reserved0: 0,
         reserved1: 0,
         reserved: [0; 4],
+    }
+}
+
+const fn empty_input_hook_result() -> DeskBoxInputHookResultV1 {
+    DeskBoxInputHookResultV1 {
+        struct_size: DESKBOX_INPUT_HOOK_RESULT_V1_SIZE_64,
+        struct_version: DESKBOX_INPUT_HOOK_STRUCT_VERSION_1,
+        status: DESKBOX_NATIVE_STATUS_OK,
+        operation_hresult: DESKBOX_NATIVE_S_OK,
+        win32_error: 0,
+        is_active: 0,
+        thread_id: 0,
+        drained_sample_count: 0,
+        last_callback_ticks: 0,
+        mouse_down_count: 0,
+        injected_count: 0,
+        dropped_count: 0,
+        reserved: [0; 2],
     }
 }
 
@@ -892,7 +973,7 @@ unsafe fn validate_explorer_shell_launch_request(
             is_valid_explorer_shell_input_string(&request_ref.working_directory, true)
         }
         // SAFETY: Request pointer readability is an ABI caller contract.
-        || !unsafe { is_valid_explorer_shell_input_string(&request_ref.verb, false) }
+        || !unsafe { is_valid_explorer_shell_input_string(&request_ref.verb, true) }
     {
         return DESKBOX_NATIVE_STATUS_INVALID_ARGUMENT;
     }
@@ -1035,6 +1116,64 @@ unsafe fn validate_recycle_bin_request(request: *const DeskBoxRecycleBinRequestV
     DESKBOX_NATIVE_STATUS_OK
 }
 
+unsafe fn validate_input_hook_result_envelope(result: *mut DeskBoxInputHookResultV1) -> u32 {
+    if result.is_null() {
+        return DESKBOX_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+
+    // SAFETY: The exported ABI requires a valid, readable result pointer.
+    let result_ref = unsafe { &*result };
+    if result_ref.struct_size != size_of::<DeskBoxInputHookResultV1>() as u32
+        || result_ref.struct_version != DESKBOX_INPUT_HOOK_STRUCT_VERSION_1
+    {
+        return DESKBOX_NATIVE_STATUS_INCOMPATIBLE_STRUCT;
+    }
+
+    DESKBOX_NATIVE_STATUS_OK
+}
+
+unsafe fn validate_input_hook_request(request: *const DeskBoxInputHookRequestV1) -> u32 {
+    if request.is_null() {
+        return DESKBOX_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+
+    // SAFETY: The exported ABI requires a valid, readable request pointer.
+    let request_ref = unsafe { &*request };
+    if request_ref.struct_size != size_of::<DeskBoxInputHookRequestV1>() as u32
+        || request_ref.struct_version != DESKBOX_INPUT_HOOK_STRUCT_VERSION_1
+    {
+        return DESKBOX_NATIVE_STATUS_INCOMPATIBLE_STRUCT;
+    }
+
+    let valid_buffer = match request_ref.operation {
+        DESKBOX_INPUT_HOOK_OPERATION_START_MOUSE_LL => {
+            request_ref.samples_buffer.is_null() && request_ref.sample_capacity == 0
+        }
+        DESKBOX_INPUT_HOOK_OPERATION_STOP_MOUSE_LL => {
+            request_ref.notify_event_handle == 0
+                && request_ref.samples_buffer.is_null()
+                && request_ref.sample_capacity == 0
+        }
+        DESKBOX_INPUT_HOOK_OPERATION_QUERY_AND_DRAIN_MOUSE_LL => {
+            request_ref.notify_event_handle == 0
+                && request_ref.sample_capacity <= DESKBOX_INPUT_HOOK_MAX_SAMPLE_CAPACITY
+                && ((request_ref.sample_capacity == 0 && request_ref.samples_buffer.is_null())
+                    || (request_ref.sample_capacity > 0 && !request_ref.samples_buffer.is_null()))
+        }
+        _ => false,
+    };
+
+    if request_ref.flags != 0
+        || request_ref.reserved0 != 0
+        || request_ref.reserved != [0; 3]
+        || !valid_buffer
+    {
+        return DESKBOX_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+
+    DESKBOX_NATIVE_STATUS_OK
+}
+
 unsafe fn initialize_valid_result(result: *mut DeskBoxShortcutReadResultV2) {
     // SAFETY: The caller first passed validate_result_envelope.
     unsafe { result.write(empty_result()) };
@@ -1098,6 +1237,13 @@ pub unsafe extern "C" fn deskbox_shortcut_read_v2(
     request: *const DeskBoxShortcutReadRequestV2,
     result: *mut DeskBoxShortcutReadResultV2,
 ) -> u32 {
+    ffi_status_guard(|| unsafe { deskbox_shortcut_read_v2_inner(request, result) })
+}
+
+unsafe fn deskbox_shortcut_read_v2_inner(
+    request: *const DeskBoxShortcutReadRequestV2,
+    result: *mut DeskBoxShortcutReadResultV2,
+) -> u32 {
     // SAFETY: Pointer validity is part of the exported ABI's caller contract.
     let result_status = unsafe { validate_result_envelope(result) };
     if result_status != DESKBOX_NATIVE_STATUS_OK {
@@ -1132,6 +1278,13 @@ pub unsafe extern "C" fn deskbox_shortcut_read_v2(
 /// output buffer must be writable for its declared capacity.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn deskbox_shortcut_resolve_no_ui_v2(
+    request: *const DeskBoxShortcutResolveRequestV2,
+    result: *mut DeskBoxShortcutReadResultV2,
+) -> u32 {
+    ffi_status_guard(|| unsafe { deskbox_shortcut_resolve_no_ui_v2_inner(request, result) })
+}
+
+unsafe fn deskbox_shortcut_resolve_no_ui_v2_inner(
     request: *const DeskBoxShortcutResolveRequestV2,
     result: *mut DeskBoxShortcutReadResultV2,
 ) -> u32 {
@@ -1205,6 +1358,13 @@ pub unsafe extern "C" fn deskbox_shortcut_write_v2(
     request: *const DeskBoxShortcutWriteRequestV2,
     result: *mut DeskBoxShortcutWriteResultV2,
 ) -> u32 {
+    ffi_status_guard(|| unsafe { deskbox_shortcut_write_v2_inner(request, result) })
+}
+
+unsafe fn deskbox_shortcut_write_v2_inner(
+    request: *const DeskBoxShortcutWriteRequestV2,
+    result: *mut DeskBoxShortcutWriteResultV2,
+) -> u32 {
     // SAFETY: Pointer validity is part of the exported ABI's caller contract.
     let result_status = unsafe { validate_write_result_envelope(result) };
     if result_status != DESKBOX_NATIVE_STATUS_OK {
@@ -1244,6 +1404,13 @@ pub unsafe extern "C" fn deskbox_shortcut_resolve_with_ui_v2(
     request: *const DeskBoxShortcutUiResolveRequestV2,
     result: *mut DeskBoxShortcutUiResolveResultV2,
 ) -> u32 {
+    ffi_status_guard(|| unsafe { deskbox_shortcut_resolve_with_ui_v2_inner(request, result) })
+}
+
+unsafe fn deskbox_shortcut_resolve_with_ui_v2_inner(
+    request: *const DeskBoxShortcutUiResolveRequestV2,
+    result: *mut DeskBoxShortcutUiResolveResultV2,
+) -> u32 {
     // SAFETY: Pointer validity is part of the exported ABI's caller contract.
     let result_status = unsafe { validate_ui_resolve_result_envelope(result) };
     if result_status != DESKBOX_NATIVE_STATUS_OK {
@@ -1277,6 +1444,13 @@ pub unsafe extern "C" fn deskbox_shortcut_resolve_with_ui_v2(
 /// must remain readable and writable for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn deskbox_music_volume_v1(
+    request: *const DeskBoxMusicVolumeRequestV1,
+    result: *mut DeskBoxMusicVolumeResultV1,
+) -> u32 {
+    ffi_status_guard(|| unsafe { deskbox_music_volume_v1_inner(request, result) })
+}
+
+unsafe fn deskbox_music_volume_v1_inner(
     request: *const DeskBoxMusicVolumeRequestV1,
     result: *mut DeskBoxMusicVolumeResultV1,
 ) -> u32 {
@@ -1316,6 +1490,13 @@ pub unsafe extern "C" fn deskbox_music_volume_v1(
 /// `result` must remain readable and writable for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn deskbox_explorer_shell_launch_v1(
+    request: *const DeskBoxExplorerShellLaunchRequestV1,
+    result: *mut DeskBoxExplorerShellLaunchResultV1,
+) -> u32 {
+    ffi_status_guard(|| unsafe { deskbox_explorer_shell_launch_v1_inner(request, result) })
+}
+
+unsafe fn deskbox_explorer_shell_launch_v1_inner(
     request: *const DeskBoxExplorerShellLaunchRequestV1,
     result: *mut DeskBoxExplorerShellLaunchResultV1,
 ) -> u32 {
@@ -1361,6 +1542,13 @@ pub unsafe extern "C" fn deskbox_quick_access_v1(
     request: *const DeskBoxQuickAccessRequestV1,
     result: *mut DeskBoxQuickAccessResultV1,
 ) -> u32 {
+    ffi_status_guard(|| unsafe { deskbox_quick_access_v1_inner(request, result) })
+}
+
+unsafe fn deskbox_quick_access_v1_inner(
+    request: *const DeskBoxQuickAccessRequestV1,
+    result: *mut DeskBoxQuickAccessResultV1,
+) -> u32 {
     // SAFETY: Pointer validity is part of the exported ABI's caller contract.
     let result_status = unsafe { validate_quick_access_result_envelope(result) };
     if result_status != DESKBOX_NATIVE_STATUS_OK {
@@ -1403,6 +1591,13 @@ pub unsafe extern "C" fn deskbox_recycle_bin_v1(
     request: *const DeskBoxRecycleBinRequestV1,
     result: *mut DeskBoxRecycleBinResultV1,
 ) -> u32 {
+    ffi_status_guard(|| unsafe { deskbox_recycle_bin_v1_inner(request, result) })
+}
+
+unsafe fn deskbox_recycle_bin_v1_inner(
+    request: *const DeskBoxRecycleBinRequestV1,
+    result: *mut DeskBoxRecycleBinResultV1,
+) -> u32 {
     // SAFETY: Pointer validity is part of the exported ABI's caller contract.
     let result_status = unsafe { validate_recycle_bin_result_envelope(result) };
     if result_status != DESKBOX_NATIVE_STATUS_OK {
@@ -1429,12 +1624,59 @@ pub unsafe extern "C" fn deskbox_recycle_bin_v1(
     unsafe { recycle_bin::execute(request_ref, result_ref) }
 }
 
+/// Starts, stops, or drains the CLR-free low-level mouse hook pump hosted on a
+/// pure native thread inside `deskbox_native.dll`.
+///
+/// # Safety
+///
+/// `request` must point to a readable `DeskBoxInputHookRequestV1`; any non-null
+/// `samples_buffer` must remain writable for `sample_capacity` elements.
+/// `result` must remain readable and writable for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn deskbox_input_hook_v1(
+    request: *const DeskBoxInputHookRequestV1,
+    result: *mut DeskBoxInputHookResultV1,
+) -> u32 {
+    ffi_status_guard(|| unsafe { deskbox_input_hook_v1_inner(request, result) })
+}
+
+unsafe fn deskbox_input_hook_v1_inner(
+    request: *const DeskBoxInputHookRequestV1,
+    result: *mut DeskBoxInputHookResultV1,
+) -> u32 {
+    let result_status = unsafe { validate_input_hook_result_envelope(result) };
+    if result_status != DESKBOX_NATIVE_STATUS_OK {
+        return result_status;
+    }
+
+    unsafe { result.write(empty_input_hook_result()) };
+    let request_status = unsafe { validate_input_hook_request(request) };
+    if request_status != DESKBOX_NATIVE_STATUS_OK {
+        let result_ref = unsafe { &mut *result };
+        result_ref.status = request_status;
+        result_ref.operation_hresult = DESKBOX_NATIVE_E_INVALIDARG;
+        return request_status;
+    }
+
+    let request_ref = unsafe { &*request };
+    let result_ref = unsafe { &mut *result };
+    unsafe { input_hook::execute(request_ref, result_ref) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffi_status_guard_converts_panic_to_internal_error() {
+        let status = ffi_status_guard(|| panic!("simulated in-process edge-case panic"));
+        assert_eq!(status, DESKBOX_NATIVE_STATUS_INTERNAL_ERROR);
+        assert_eq!(ffi_status_guard(|| DESKBOX_NATIVE_STATUS_OK), DESKBOX_NATIVE_STATUS_OK);
+    }
     use std::{
+        ffi::OsString,
         fs,
-        os::windows::ffi::OsStrExt,
+        os::windows::ffi::{OsStrExt, OsStringExt},
         path::{Path, PathBuf},
         ptr::{null, null_mut},
         sync::atomic::{AtomicU64, Ordering},
@@ -1443,6 +1685,7 @@ mod tests {
     use windows::{
         Win32::{
             Foundation::RPC_E_CHANGED_MODE,
+            Storage::FileSystem::GetLongPathNameW,
             System::Com::{
                 CLSCTX_INPROC_SERVER, COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
                 CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
@@ -1503,11 +1746,14 @@ mod tests {
 
         fn new_with_optional_fields(arguments: &str, include_optional_fields: bool) -> Self {
             let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!(
+            let raw_root = std::env::temp_dir().join(format!(
                 "deskbox-native-shortcut-{}-{id}",
                 std::process::id()
             ));
-            fs::create_dir_all(&root).expect("create shortcut fixture root");
+            fs::create_dir_all(&raw_root).expect("create shortcut fixture root");
+            // Windows CI runners often expose %TEMP% as an 8.3 short path (e.g. RUNNER~1),
+            // whereas IShellLinkW::SetPath/GetPath returns the canonical long target path.
+            let root = expand_long_path(&raw_root);
 
             let target_path = root.join("目标 application.exe");
             let working_directory = root.join("工作 目录");
@@ -1642,6 +1888,22 @@ mod tests {
 
     fn nul_terminated_path(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    fn expand_long_path(path: &Path) -> PathBuf {
+        let input = nul_terminated_path(path);
+        // SAFETY: `input` is NUL-terminated; passing `None` queries the required buffer size.
+        let required = unsafe { GetLongPathNameW(PCWSTR(input.as_ptr()), None) };
+        if required == 0 {
+            return path.to_path_buf();
+        }
+        let mut buffer = vec![0_u16; required as usize];
+        // SAFETY: `buffer` has the exact length reported by the size query above.
+        let written = unsafe { GetLongPathNameW(PCWSTR(input.as_ptr()), Some(&mut buffer)) };
+        if written == 0 || (written as usize) >= buffer.len() {
+            return path.to_path_buf();
+        }
+        PathBuf::from(OsString::from_wide(&buffer[..written as usize]))
     }
 
     fn nul_terminated_text(value: &str) -> Vec<u16> {
@@ -1898,11 +2160,47 @@ mod tests {
     #[test]
     fn exported_contract_matches_abi_v2() {
         assert_eq!(deskbox_native_abi_version(), 2);
-        assert_eq!(deskbox_native_capabilities(), 511);
+        assert_eq!(deskbox_native_capabilities(), 1023);
     }
 
     #[test]
     fn x64_struct_layout_is_frozen() {
+        assert_eq!(
+            size_of::<DeskBoxMouseDownSampleV1>(),
+            DESKBOX_MOUSE_DOWN_SAMPLE_V1_SIZE_64 as usize
+        );
+        assert_eq!(
+            size_of::<DeskBoxInputHookRequestV1>(),
+            DESKBOX_INPUT_HOOK_REQUEST_V1_SIZE_64 as usize
+        );
+        assert_eq!(
+            size_of::<DeskBoxInputHookResultV1>(),
+            DESKBOX_INPUT_HOOK_RESULT_V1_SIZE_64 as usize
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskBoxInputHookRequestV1, notify_event_handle),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskBoxInputHookRequestV1, samples_buffer),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskBoxInputHookRequestV1, sample_capacity),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskBoxInputHookRequestV1, reserved),
+            40
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskBoxInputHookResultV1, last_callback_ticks),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(DeskBoxInputHookResultV1, reserved),
+            64
+        );
         assert_eq!(size_of::<DeskBoxNativeUtf16BufferV1>(), 16);
         assert_eq!(
             size_of::<DeskBoxNativeUtf16StringV1>(),
@@ -2156,6 +2454,17 @@ mod tests {
     }
 
     #[test]
+    fn explorer_shell_launch_accepts_empty_default_verb_in_request_validation() {
+        let path: Vec<u16> = r"C:\Windows\System32\Fonts\segoeui.ttf".encode_utf16().collect();
+        let request = valid_explorer_shell_launch_request(&path, &[], &[]);
+
+        // SAFETY: The test supplies a valid request structure.
+        let status = unsafe { validate_explorer_shell_launch_request(&request) };
+
+        assert_eq!(status, DESKBOX_NATIVE_STATUS_OK);
+    }
+
+    #[test]
     fn explorer_shell_launch_rejects_embedded_nul_before_com_is_attempted() {
         let path = [b'a' as u16, 0, b'b' as u16];
         let verb: Vec<u16> = "open".encode_utf16().collect();
@@ -2377,7 +2686,10 @@ mod tests {
         let (status, result) = write_shortcut_file(&fixture.link_path, &values);
 
         assert_eq!(status, DESKBOX_NATIVE_STATUS_OK);
-        assert_eq!(result.succeeded_fields, ALL_SHORTCUT_FIELDS);
+        assert_eq!(
+            result.succeeded_fields,
+            ALL_SHORTCUT_FIELDS & !DESKBOX_SHORTCUT_FIELD_ICON_PATH
+        );
         let read = read_shortcut_file(
             &fixture.link_path,
             DESKBOX_SHORTCUT_READ_MODE_STORED_RAW,
@@ -2481,7 +2793,10 @@ mod tests {
 
         assert_eq!(status, DESKBOX_NATIVE_STATUS_OPERATION_FAILED);
         assert_eq!(result.attempted_phases, WRITE_PHASES);
-        assert_eq!(result.succeeded_fields, ALL_SHORTCUT_FIELDS);
+        assert_eq!(
+            result.succeeded_fields,
+            ALL_SHORTCUT_FIELDS & !DESKBOX_SHORTCUT_FIELD_ICON_PATH
+        );
         assert_ne!(result.save_hresult, DESKBOX_NATIVE_S_OK);
         assert_eq!(result.operation_hresult, result.save_hresult);
         assert!(!missing_parent_link.exists());
@@ -2505,7 +2820,7 @@ mod tests {
             let (status, result) = write_shortcut_file(&fixture.link_path, &values);
 
             assert_eq!(status, DESKBOX_NATIVE_STATUS_OK);
-            assert_eq!(result.com_hresult, RPC_E_CHANGED_MODE.0);
+            assert_eq!(result.com_hresult, DESKBOX_NATIVE_S_FALSE);
             assert_eq!(result.attempted_phases, WRITE_PHASES);
         })
         .join()
@@ -2691,7 +3006,7 @@ mod tests {
             let call = resolve_shortcut_file(&fixture.link_path, 100, [520; 5], 0);
 
             assert_eq!(call.status, DESKBOX_NATIVE_STATUS_OK);
-            assert_eq!(call.result.com_hresult, RPC_E_CHANGED_MODE.0);
+            assert_eq!(call.result.com_hresult, DESKBOX_NATIVE_S_FALSE);
             assert_eq!(call.result.attempted_phases, RESOLVE_PHASES);
         })
         .join()
@@ -2921,7 +3236,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_mta_call_records_s_false_and_balances_its_com_count() {
+    fn existing_mta_call_records_changed_mode_and_reuses_the_apartment() {
         thread::spawn(|| {
             let fixture = ShortcutFixture::new("--mta");
             let _outer_com_guard = initialize_com(COINIT_MULTITHREADED);
@@ -2933,14 +3248,14 @@ mod tests {
             );
 
             assert_eq!(call.status, DESKBOX_NATIVE_STATUS_OK);
-            assert_eq!(call.result.com_hresult, DESKBOX_NATIVE_S_FALSE);
+            assert_eq!(call.result.com_hresult, RPC_E_CHANGED_MODE.0);
         })
         .join()
         .expect("MTA shortcut read thread");
     }
 
     #[test]
-    fn existing_sta_call_records_changed_mode_and_reuses_the_apartment() {
+    fn nested_sta_call_records_s_false_and_balances_its_com_count() {
         thread::spawn(|| {
             let fixture = ShortcutFixture::new("--sta");
             let _outer_com_guard = initialize_com(COINIT_APARTMENTTHREADED);
@@ -2952,7 +3267,7 @@ mod tests {
             );
 
             assert_eq!(call.status, DESKBOX_NATIVE_STATUS_OK);
-            assert_eq!(call.result.com_hresult, RPC_E_CHANGED_MODE.0);
+            assert_eq!(call.result.com_hresult, DESKBOX_NATIVE_S_FALSE);
         })
         .join()
         .expect("STA shortcut read thread");
@@ -2960,17 +3275,17 @@ mod tests {
 
     #[test]
     fn stored_raw_argument_source_boundary_is_reported_conservatively() {
-        for length in [259, 260, 261] {
+        for length in [4095, 4096, 4097] {
             let fixture = ShortcutFixture::new(&"x".repeat(length));
             let call = read_shortcut_file(
                 &fixture.link_path,
                 DESKBOX_SHORTCUT_READ_MODE_STORED_RAW,
-                [600; 5],
+                [5000; 5],
                 0,
             );
 
             assert_eq!(call.status, DESKBOX_NATIVE_STATUS_OK, "length {length}");
-            assert_eq!(call.arguments_text(), "x".repeat(length.min(259)));
+            assert_eq!(call.arguments_text(), "x".repeat(length.min(4095)));
             assert_eq!(
                 call.result.source_truncated_fields, DESKBOX_SHORTCUT_FIELD_ARGUMENTS,
                 "length {length}"
@@ -2980,17 +3295,17 @@ mod tests {
 
     #[test]
     fn diagnostic_argument_source_boundary_is_reported_conservatively() {
-        for length in [511, 512, 513] {
+        for length in [4095, 4096, 4097] {
             let fixture = ShortcutFixture::new(&"y".repeat(length));
             let call = read_shortcut_file(
                 &fixture.link_path,
                 DESKBOX_SHORTCUT_READ_MODE_EFFECTIVE_DIAGNOSTIC,
-                [600; 5],
+                [5000; 5],
                 0,
             );
 
             assert_eq!(call.status, DESKBOX_NATIVE_STATUS_OK, "length {length}");
-            assert_eq!(call.arguments_text(), "y".repeat(length.min(511)));
+            assert_eq!(call.arguments_text(), "y".repeat(length.min(4095)));
             assert_eq!(
                 call.result.source_truncated_fields, DESKBOX_SHORTCUT_FIELD_ARGUMENTS,
                 "length {length}"
@@ -3000,12 +3315,12 @@ mod tests {
 
     #[test]
     fn long_unicode_arguments_are_preserved_in_both_read_modes() {
-        let stored_arguments = "\u{53c2}\u{6570}\u{1f980}".repeat(60);
+        let stored_arguments = "\u{53c2}\u{6570}\u{1f980}".repeat(600);
         let stored_fixture = ShortcutFixture::new(&stored_arguments);
         let stored_call = read_shortcut_file(
             &stored_fixture.link_path,
             DESKBOX_SHORTCUT_READ_MODE_STORED_RAW,
-            [600; 5],
+            [5000; 5],
             0,
         );
 
@@ -3013,13 +3328,13 @@ mod tests {
         assert_eq!(stored_call.arguments_text(), stored_arguments);
         assert_eq!(stored_call.result.source_truncated_fields, 0);
 
-        let diagnostic_value = "\u{8def}\u{5f84}\u{1f680}".repeat(110);
+        let diagnostic_value = "\u{8def}\u{5f84}\u{1f680}".repeat(600);
         let diagnostic_arguments = format!("\u{3000}{diagnostic_value}\u{2003}");
         let diagnostic_fixture = ShortcutFixture::new(&diagnostic_arguments);
         let diagnostic_call = read_shortcut_file(
             &diagnostic_fixture.link_path,
             DESKBOX_SHORTCUT_READ_MODE_EFFECTIVE_DIAGNOSTIC,
-            [600; 5],
+            [5000; 5],
             0,
         );
 

@@ -45,13 +45,16 @@ public sealed partial class WidgetManager
 
     private IWidgetContent CreateFileSurfaceContent(WidgetConfig config)
     {
-        return new FileWidgetContentAdapter(
+        var adapter = new FileWidgetContentAdapter(
             config,
             _fileService,
             _organizerService,
             _settingsService,
             _localizationService,
             DispatcherQueue.GetForCurrentThread());
+        adapter.ViewModel.ExternalRootFolderSignalHandler =
+            (oldPath, newPath) => ReconcileExternalWidgetFolderRenameAsync(config.Id, oldPath, newPath);
+        return adapter;
     }
 
     /// <summary>
@@ -94,6 +97,15 @@ public sealed partial class WidgetManager
             {
                 await beforeRetireAsync();
             }
+
+            if (retiringSurfaceClaims is not null)
+            {
+                foreach (WidgetSurfaceClaimTransfer<IDesktopWidgetWindow> claim in retiringSurfaceClaims)
+                {
+                    _widgetSurfaces.RemoveSurface(claim.Session.SurfaceId);
+                }
+            }
+
             return;
         }
 

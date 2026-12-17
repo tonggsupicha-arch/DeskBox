@@ -83,14 +83,14 @@ public sealed class FeatureSettingsBoundaryContractTests
         // plus the selected action set, idle/hidden working-set trims) writes
         // through InteractionSettingsCoordinator.
         Regex interactionWrite = new(
-            @"\b(?:_settingsService\s*\.\s*Settings|settings)\s*\.\s*(?:WidgetShell\s*\.\s*)?(?:AutoStart|AutoCheckForUpdates|DoubleClickToOpen|FileItemSystemContextMenuEnabled|ResizeSnapEnabled|WidgetSnapSpacing|KeepWidgetsVisibleOnShowDesktop|ShowHoverButtons|WidgetHoverButtonActions|WidgetLayerMode|IdleWorkingSetTrimEnabled|ImmediateHiddenWorkingSetTrimEnabled)\s*=(?!=)");
+            @"\b(?:_settingsService\s*\.\s*Settings|settings)\s*\.\s*(?:WidgetShell\s*\.\s*)?(?:AutoStart|AutoCheckForUpdates|DoubleClickToOpen|FileItemSystemContextMenuEnabled|ResizeSnapEnabled|WidgetSnapSpacing|KeepWidgetsVisibleOnShowDesktop|ShowHoverButtons|WidgetHoverButtonActions|WidgetLayerMode|DynamicClickRaiseScope|IdleWorkingSetTrimEnabled|ImmediateHiddenWorkingSetTrimEnabled)\s*=(?!=)");
         // Batch 35: the file-display section (file-name extension visibility
         // plus the shortcut-extension hiding rule, shortcut link-arrow
         // overlay, image-file icon projection, list-item detail lines,
         // file-item path tooltips) writes through
         // FileDisplaySettingsCoordinator.
         Regex fileDisplayWrite = new(
-            @"\b(?:_settingsService\s*\.\s*Settings|settings)\s*\.\s*(?:FileWidget\s*\.\s*)?(?:ShowFileExtensions|HideShortcutExtensionWhenShowingFileExtensions|HideShortcutArrowOverlay|ShowImageFilesAsIcons|ShowListItemDetails|ShowFileItemPathTooltips)\s*=(?!=)");
+            @"\b(?:_settingsService\s*\.\s*Settings|settings)\s*\.\s*(?:FileWidget\s*\.\s*)?(?:ShowFileExtensions|HideShortcutExtensionWhenShowingFileExtensions|HideShortcutArrowOverlay|ShowImageFilesAsIcons|ShowListItemDetails|ShowFileItemPathTooltips|ShowFileWidgetScrollBar)\s*=(?!=)");
         // Batch 36: the file-stack section (stack master switch, auto-stacking,
         // grouping mode plus the custom-rule collection, auto-stack threshold,
         // stack ordering, open mode, popover layout/style and the unmatched-file

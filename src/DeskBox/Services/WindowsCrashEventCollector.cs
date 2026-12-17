@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Xml;
+using DeskBox.Platform;
 
 namespace DeskBox.Services;
 
@@ -59,6 +60,125 @@ internal static class WindowsCrashEventFilterPolicy
         return trimmed.EndsWith(imageName, StringComparison.OrdinalIgnoreCase) &&
             (trimmed.Length == imageName.Length ||
                 trimmed[^(imageName.Length + 1)] is '\\' or '/');
+    }
+
+    internal const string RuntimeMessageApplicationKey = "Application";
+    internal const string RuntimeMessageExceptionTypeKey = "ExceptionInfo";
+
+    /// <summary>
+    /// Reads the two metadata values of a .NET Runtime 1026 message. That
+    /// event carries one unnamed <c>Data</c> holding the whole runtime
+    /// message, with localized labels ("Application: DeskBox.exe" /
+    /// "Exception Info: System.NullReferenceException" on an English system,
+    /// translated elsewhere). The image name and the exception type name are
+    /// the metadata the package wants; the description and the stack frames
+    /// are payload and stay out. Values are therefore recognized by shape,
+    /// never by label.
+    /// </summary>
+    internal static bool TryReadRuntimeMessageMetadata(
+        string message,
+        out string application,
+        out string exceptionType)
+    {
+        application = string.Empty;
+        exceptionType = string.Empty;
+        if (string.IsNullOrEmpty(message))
+        {
+            return false;
+        }
+
+        foreach (string rawLine in message.Split('\n'))
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            int labelEnd = line.IndexOf(':');
+            string value = (labelEnd > 0 && labelEnd < 32 ? line[(labelEnd + 1)..] : line).Trim();
+            if (value.Length == 0)
+            {
+                continue;
+            }
+
+            if (application.Length == 0 && LooksLikeImageName(value))
+            {
+                application = value;
+            }
+            else if (exceptionType.Length == 0 && LooksLikeNamespaceQualifiedTypeName(value))
+            {
+                exceptionType = value;
+            }
+        }
+
+        return application.Length > 0 || exceptionType.Length > 0;
+    }
+
+    // "DeskBox.exe" and nothing else: no path, no arguments, no quotes.
+    private static bool LooksLikeImageName(string value)
+    {
+        if (value.Length is <= 4 or > 255 ||
+            !value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        foreach (char c in value)
+        {
+            if (c is ' ' or '\t' or '\\' or '/' or ':' or '"' or '\'')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool LooksLikeNamespaceQualifiedTypeName(string value)
+    {
+        // "System.NullReferenceException", "DeskBox.Services.SomeException":
+        // an uppercase leading letter, dotted segments that each start with a
+        // letter or underscore, and nothing else. Versions ("v4.0.30319"),
+        // paths, and stack frames ("at Foo.Bar() in ...") all fail the shape.
+        if (value.Length is < 3 or > 200 ||
+            value[0] is not (>= 'A' and <= 'Z'))
+        {
+            return false;
+        }
+
+        bool hasDot = false;
+        bool segmentStart = true;
+        foreach (char c in value)
+        {
+            if (c == '.')
+            {
+                if (segmentStart)
+                {
+                    return false;
+                }
+
+                hasDot = true;
+                segmentStart = true;
+                continue;
+            }
+
+            if (segmentStart)
+            {
+                if (!(char.IsAsciiLetter(c) || c == '_'))
+                {
+                    return false;
+                }
+
+                segmentStart = false;
+            }
+            else if (!(char.IsAsciiLetterOrDigit(c) || c == '_'))
+            {
+                return false;
+            }
+        }
+
+        return hasDot && !segmentStart;
     }
 }
 
@@ -209,6 +329,32 @@ internal sealed class WindowsCrashEventCollector
                     properties[pendingDataName] = valueSanitizer(reader.Value);
                     pendingDataName = null;
                 }
+                else if (insideEventData)
+                {
+                    // Unnamed <Data>: the .NET Runtime 1026 message. Without
+                    // this branch the event carries no property at all, so the
+                    // image filter dropped every managed unhandled exception
+                    // — the crash type a .NET app reports first. Only the image
+                    // name and exception type are kept (never the stack).
+                    if (WindowsCrashEventFilterPolicy.TryReadRuntimeMessageMetadata(
+                            reader.Value,
+                            out string application,
+                            out string exceptionType))
+                    {
+                        properties ??= [];
+                        if (application.Length > 0)
+                        {
+                            properties[WindowsCrashEventFilterPolicy.RuntimeMessageApplicationKey] =
+                                valueSanitizer(application);
+                        }
+
+                        if (exceptionType.Length > 0)
+                        {
+                            properties[WindowsCrashEventFilterPolicy.RuntimeMessageExceptionTypeKey] =
+                                valueSanitizer(exceptionType);
+                        }
+                    }
+                }
 
                 continue;
             }
@@ -298,29 +444,62 @@ internal sealed class WindowsCrashEventCollector
             return await _stdoutOverride();
         }
 
+        if (Win32Helper.IsWindowsInSModeLockdown())
+        {
+            throw new PlatformNotSupportedException("wevtutil is skipped under Windows S Mode lockdown policy.");
+        }
+
         return await RunProcessAsync(startInfo, cancellationToken);
     }
+
+    private static readonly TimeSpan WevtutilTimeout = TimeSpan.FromSeconds(8);
 
     private static async Task<string> RunProcessAsync(
         ProcessStartInfo startInfo,
         CancellationToken cancellationToken)
     {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(WevtutilTimeout);
+        CancellationToken token = timeoutCts.Token;
+
         using var process = new Process { StartInfo = startInfo };
         if (!process.Start())
         {
             throw new InvalidOperationException("wevtutil failed to start.");
         }
 
-        string output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
-        _ = await process.StandardError.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-        if (string.IsNullOrWhiteSpace(output))
+        try
         {
-            throw new InvalidOperationException(
-                $"wevtutil produced no output (exit code {process.ExitCode}).");
-        }
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(token);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(token);
+            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+            await process.WaitForExitAsync(token).ConfigureAwait(false);
 
-        return output;
+            string output = await stdoutTask.ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                throw new InvalidOperationException(
+                    $"wevtutil produced no output (exit code {process.ExitCode}).");
+            }
+
+            return output;
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup when EventLog / wevtutil is hung.
+            }
+
+            throw;
+        }
     }
 }
 

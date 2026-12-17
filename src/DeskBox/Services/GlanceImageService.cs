@@ -20,7 +20,7 @@ internal sealed partial class GlanceImageCatalogJsonContext : JsonSerializerCont
 {
 }
 
-public sealed class GlanceImageService
+public sealed partial class GlanceImageService
 {
     private const int TargetCatalogSizePerCategory = 12;
     private const int MaximumCacheItemsPerCategory = 18;
@@ -312,6 +312,26 @@ public sealed class GlanceImageService
         }
     }
 
+    private static bool IsPathUnderDirectory(string? candidatePath, string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(directoryPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullDir = Path.GetFullPath(directoryPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
+                             Path.DirectorySeparatorChar;
+            string fullCandidate = Path.GetFullPath(candidatePath);
+            return fullCandidate.StartsWith(fullDir, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static GlanceImageInfo CreateLocalImage(string path)
     {
         string fullPath = Path.GetFullPath(path);
@@ -333,10 +353,39 @@ public sealed class GlanceImageService
         try
         {
             string json = await File.ReadAllTextAsync(_catalogPath, cancellationToken);
-            return JsonSerializer.Deserialize(
+            List<GlanceImageInfo> loaded = JsonSerializer.Deserialize(
                        json,
                        GlanceImageCatalogJsonContext.Default.ImageCatalog) ??
                    [];
+            for (int i = 0; i < loaded.Count; i++)
+            {
+                GlanceImageInfo entry = loaded[i];
+                if (string.IsNullOrWhiteSpace(entry.LocalPath) ||
+                    IsPathUnderDirectory(entry.LocalPath, _imageDirectory))
+                {
+                    continue;
+                }
+
+                string fileName = Path.GetFileName(entry.LocalPath);
+                if (!string.IsNullOrWhiteSpace(fileName))
+                {
+                    string remapped = Path.Combine(_imageDirectory, fileName);
+                    if (File.Exists(remapped))
+                    {
+                        loaded[i] = new GlanceImageInfo
+                        {
+                            Id = entry.Id,
+                            LocalPath = remapped,
+                            Title = entry.Title,
+                            OnlineProvider = entry.OnlineProvider,
+                            OnlineCategory = entry.OnlineCategory,
+                            CachedAtUtc = entry.CachedAtUtc
+                        };
+                    }
+                }
+            }
+
+            return loaded;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -418,7 +467,7 @@ public sealed class GlanceImageService
     {
         string categoryTitle = category switch
         {
-            GlanceOnlineImageCategory.Featured => $"Category:Pictures of the day ({DateTime.UtcNow:yyyy})",
+            GlanceOnlineImageCategory.Featured => $"Category:Pictures of the day ({DateTime.UtcNow.ToString("yyyy", System.Globalization.CultureInfo.InvariantCulture)})",
             GlanceOnlineImageCategory.Landscapes => "Category:Featured pictures of landscapes",
             GlanceOnlineImageCategory.Cities => "Category:Quality images of cityscapes",
             GlanceOnlineImageCategory.Architecture => "Category:Featured pictures of architecture",
@@ -587,7 +636,8 @@ public sealed class GlanceImageService
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (GlanceImageInfo stale in catalog.Where(image => !kept.Contains(image)).ToArray())
         {
-            if (!keptPaths.Contains(stale.LocalPath))
+            if (!keptPaths.Contains(stale.LocalPath) &&
+                IsPathUnderDirectory(stale.LocalPath, _imageDirectory))
             {
                 TryDelete(stale.LocalPath);
             }
@@ -659,10 +709,16 @@ public sealed class GlanceImageService
             return null;
         }
 
-        string withoutTags = Regex.Replace(value, "<[^>]+>", " ");
+        string withoutTags = HtmlTagStripRegex.Replace(value, " ");
         string decoded = WebUtility.HtmlDecode(withoutTags);
-        return Regex.Replace(decoded, @"\s+", " ").Trim();
+        return WhitespaceCollapseRegex.Replace(decoded, " ").Trim();
     }
+
+    [GeneratedRegex("<[^>]+>", RegexOptions.CultureInvariant)]
+    private static partial Regex HtmlTagStripRegex { get; }
+
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex WhitespaceCollapseRegex { get; }
 
     private static string ToAbsoluteBingUrl(string? value)
     {
@@ -773,7 +829,13 @@ public sealed class GlanceImageService
 
     private static HttpClient CreateHttpClient()
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        var handler = new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+            AutomaticDecompression = DecompressionMethods.All
+        };
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("DeskBox/1.4.8 (https://deskbox.fun)");
         return client;
     }

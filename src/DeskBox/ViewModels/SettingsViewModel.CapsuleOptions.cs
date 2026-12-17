@@ -138,6 +138,7 @@ public partial class SettingsViewModel
     private static bool ClearCapsuleOverrides(WidgetConfig widget)
     {
         bool changed = widget.Metadata?.Remove(WidgetCollapseBehaviorNames.MetadataKey) == true;
+        changed |= widget.Metadata?.Remove(WidgetCompactExpansionDirectionPolicy.OverrideMetadataKey) == true;
         if (widget.CompactWidth is not null)
         {
             widget.CompactWidth = null;
@@ -202,6 +203,12 @@ public partial class SettingsViewModel
             changed = true;
         }
 
+        if (group.CompactExpansionDirection is not null)
+        {
+            group.CompactExpansionDirection = null;
+            changed = true;
+        }
+
         return changed;
     }
 
@@ -228,14 +235,18 @@ public partial class SettingsViewModel
             details.Add(_localizationService.T("Settings.Capsule.Overrides.Item.Position"));
         }
 
+        WidgetTitleIconKind iconKind = WidgetTitleIconKindNames.NormalizeKind(
+            WidgetTitleIconKindNames.FromWidgetConfig(widget));
+        string colorIconAssetName = WidgetTitleIconKindNames.GetColorAssetName(iconKind);
         string displayName = string.IsNullOrWhiteSpace(widget.Name)
-            ? GetWidgetKindDisplayName(widget.WidgetKind)
+            ? _localizationService.T(WidgetTitleIconKindNames.GetLocalizationKey(iconKind))
             : widget.Name.Trim();
         return new CapsuleOverrideSettingsItem(
             widget.Id,
             displayName,
             string.Join(" · ", details),
-            GetWidgetKindGlyph(widget.WidgetKind));
+            GetWidgetKindGlyph(widget.WidgetKind),
+            colorIconAssetName);
     }
 
     private string GetWidgetKindDisplayName(WidgetKind kind) => kind switch

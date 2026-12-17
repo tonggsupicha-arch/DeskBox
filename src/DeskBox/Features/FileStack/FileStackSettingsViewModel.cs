@@ -81,11 +81,12 @@ public sealed partial class FileStackSettingsViewModel : ObservableObject
     private readonly Func<string, object[], string> _format;
     private bool _isSyncingPresentation;
     private bool _isSynchronizingRules;
+    private bool _isReorderingRules;
     private bool _autoStacking;
     private string _groupBy = FileStackOptionKinds.GroupByKind;
     private int _threshold = FileStackOptionKinds.DefaultThreshold;
     private string _orderBy = FileStackOptionKinds.OrderByWidget;
-    private string _openMode = FileStackOptionKinds.OpenModeInline;
+    private string _openMode = FileStackOptionKinds.OpenModePopover;
     private string _popoverLayout = FileStackOptionKinds.PopoverLayoutGrid3;
     private string _popoverStyle = FileStackOptionKinds.PopoverStyleNeutral;
     private string _unmatchedBehavior = FileStackOptionKinds.UnmatchedKeepLoose;
@@ -571,11 +572,29 @@ public sealed partial class FileStackSettingsViewModel : ObservableObject
         }
     }
 
+    public bool IsReorderingRules => _isReorderingRules;
+
+    /// <summary>Suppresses intermediate Remove/Add persistence while ListView reorders CustomRules.</summary>
+    public void BeginRuleOrder()
+    {
+        _isReorderingRules = true;
+    }
+
     /// <summary>Commits a drag-reorder: refresh priorities, then persist.</summary>
     public void CommitRuleOrder()
     {
+        _isReorderingRules = false;
         UpdateRulePriorities();
+        RefreshRulePreview();
         PersistCustomRules();
+    }
+
+    public void CommitRuleOrderIfPending()
+    {
+        if (_isReorderingRules)
+        {
+            CommitRuleOrder();
+        }
     }
 
     /// <summary>
@@ -622,6 +641,11 @@ public sealed partial class FileStackSettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(HasNoRules));
         OnPropertyChanged(nameof(SettingsSummaryText));
         OnPropertyChanged(nameof(CanAddRule));
+        if (_isReorderingRules)
+        {
+            return;
+        }
+
         UpdateRulePriorities();
         RefreshRulePreview();
         if (!_isSynchronizingRules)
